@@ -9,7 +9,9 @@ from ninetwos import (
     ChatCompletion,
     InsufficientFundsError,
     ModelList,
+    NotFoundError,
     RequestState,
+    ServiceStatus,
     UsageList,
 )
 
@@ -128,3 +130,64 @@ async def test_async_models_and_chat(server: MockServer):
 def test_sync_client_context_manager(server: MockServer):
     with make_sync_client(server) as client:
         assert client.models.list().data[0].id == "zuv-0.5"
+
+def test_dynamic_model_capabilities_and_lookup(client, server: MockServer):
+    model = client.models.list().data[0]
+    assert model.capabilities is not None
+    assert model.capabilities.version == "1"
+    assert model.capabilities.limits.context_window.profile == 32768
+    assert model.capabilities.limits.context_window.serving == 98304
+    assert model.capabilities.limits.context_window.effective == 32768
+    assert model.capabilities.limits.max_output_tokens.profile == 4096
+    assert model.capabilities.limits.max_output_tokens.serving == 8192
+    assert model.capabilities.limits.max_output_tokens.effective == 4096
+    assert model.recommended_max_completion_tokens == 4096
+    assert model.effective_context_window == 32768
+    assert model.supports_streaming is True
+    assert model.capabilities.features.cancellation is True
+    assert model.capabilities.features.execution_lookup is True
+    assert model.capabilities.features.tool_calls is False
+    assert model.capabilities.features.reasoning_effort is None
+
+    assert client.models.retrieve("zuv-0.5").id == "zuv-0.5"
+    with pytest.raises(NotFoundError):
+        client.models.retrieve("not-discoverable")
+
+
+def test_status_resource(client):
+    status = client.status.retrieve()
+    assert isinstance(status, ServiceStatus)
+    assert status.service == "ninetwos-platform"
+    assert status.status == "ok"
+
+
+def test_reasoning_content_is_passthrough_not_output_text(client, server: MockServer):
+    server.reasoning_content = "Thinking…"
+    result = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=[{"role": "user", "content": "Hi"}],
+        max_completion_tokens=16,
+    )
+    assert result.choices[0].message.reasoning_content == "Thinking…"
+    assert result.output_text == "Hello"
+
+    server.stream_text_parts = ["Hello"]
+    stream = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=[{"role": "user", "content": "Hi"}],
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="reasoning-stream",
+    )
+    chunks = list(stream)
+    assert chunks[0].choices[0].delta.reasoning_content == "Thinking…"
+    assert stream.partial_content == "Hello"
+
+
+async def test_async_status_resource(server: MockServer):
+    client = make_async_client(server)
+    try:
+        status = await client.status.retrieve()
+        assert status.status == "ok"
+    finally:
+        await client.aclose()

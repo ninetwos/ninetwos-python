@@ -1,73 +1,105 @@
-# DE-00A contract-freeze integration notes
+# DE-00A contract integration notes
 
-This SDK was implemented against `ninetwos/ninetwos-platform` main at
-`f49e10c579af0224d6e2458d3ee83a3223b1fb51`. DE-00A was developed
-concurrently, so the public resource interfaces are provisional. This file
-is the checklist for replacing the provisional contract with the qualified
-one without rewriting financial semantics.
+The SDK now implements the qualified public contract from
+`ninetwos/ninetwos-platform` branch `de-00a/public-api-contract` at
+`a217bca27ff9e390c8ea3bb7d5e6676ece681e8a`:
 
-## Stable core (should not need rewrites)
+- `docs/api/openapi.yaml`
+- `docs/api/fixtures/contract.json`
+- `docs/api/fixtures/error-catalog.json`
+- `docs/api/fixtures/idempotency-cases.json`
+- `docs/api/fixtures/model-capabilities.json`
+- `docs/api/fixtures/sse-events.json`
+- `docs/api/DEFECTS.md`
 
-- `src/ninetwos/_transport.py` — one logical operation identity, one
-  idempotency key, exact canonical bytes, safe retry classification,
-  ambiguous-outcome recovery, bounded unresolved outcome.
-- `src/ninetwos/_streaming.py` — SSE parsing, terminal-marker requirement,
-  no blind restart, local-abort vs server-settlement distinction.
-- `src/ninetwos/_retry.py` — conservative retry classes.
-- `src/ninetwos/_errors.py` — normalized error hierarchy (code mappings may
-  need additions).
+The contract clone is read-only and is not part of this repository.
 
-## Provisional surface (expected integration points)
+## What is implemented
 
-| Area | Current assumption from platform main | What to change after DE-00A |
-| --- | --- | --- |
-| Base URL | Defaults to `https://api.ninetwos.com`; env `NINETWOS_BASE_URL` / `NINETWOS_URL` | Confirm canonical origin and environment variable names. |
-| Model discovery | `GET /v1/models` -> `{object, data:[{id, object, owned_by, pricing?}]}` | Regenerate `Model`/`ModelPricing` fields and pricing representation if qualified. |
-| Chat request | `model`, `messages[{role,content}]`, `max_completion_tokens` (or `max_tokens`), `temperature`, `top_p`, `stop`, `reasoning_effort` (`low`/`xhigh`), `stream`, `stream_options.include_usage` | Update `_canonical.py` validation/normalization and `ChatCompletionRequest`; add newly supported fields explicitly. Do not pass unknown fields silently. |
-| Chat response | `id`, `object`, `created`, `model`, `choices[{index,message,finish_reason}]`, `usage{prompt_tokens,completion_tokens,total_tokens}` | Regenerate response dataclasses and `raw` compatibility handling. |
-| Streaming | SSE `data:` frames of `chat.completion.chunk`, optional final `{usage:...}` frame, then `data: [DONE]`; `X-Request-Id` header | Update chunk parsing and any new terminal/error frame contract. Keep the rule that EOF without a verified terminal marker is an unknown outcome. |
-| Request lookup | `GET /v1/requests/{id}` -> `{id,status,status_detail,input_tokens,output_tokens,finish_reason,...}` with statuses `queued/processing/completed/failed/cancelled/requires_review` | Update `RequestState` and the recovery state mapping in `_transport._recover` / `_stream_outcome_error`. |
-| Usage | `GET /v1/usage?from=&to=&key=` -> `{object,summary,data[]}` | Update `UsageSummary`, `MeteringRecord`, and query parameter names. |
-| Error envelope | `{error:{code,message}}` (plus legacy `{error: "string"}`) | Update `parse_error_body` and `_CODE_ERRORS`; add new typed subclasses only where callers need distinct handling. |
-| Idempotency conflict | SDK-local conflict is deterministic; server conflict mapping expects 409 codes such as `idempotency_conflict`/`execution_in_progress` | If DE-00A defines a different status/code, update `_CODE_ERRORS` and `classify_status`. |
-| Retryable pre-dispatch codes | `model_unavailable`, `serving_unavailable`, `serving_revision_mismatch`, `tokenizer_unavailable`, `inference_unavailable`, `capacity_exhausted`; 429 | Reconcile with the qualified error catalog. Only codes that guarantee no dispatch may be blindly retried. |
-| Ambiguous codes | `inference_outcome_unknown`, unrecognized 503, 408/500/502/504 after send | Reconcile with qualified recovery contract; keep ambiguous outcomes out of blind retry. |
+| Contract area | SDK location |
+| --- | --- |
+| Dynamic `capabilities` on `GET /v1/models` | `_types.ModelCapabilities` (`limits.context_window.{profile,serving,effective}`, `limits.max_output_tokens.{profile,serving,effective,recommended}`, `features.*`), `Model.recommended_max_completion_tokens`, `Model.effective_context_window`, `Model.supports_streaming`, `client.models.retrieve()` |
+| Canonical/alias output tokens | `_canonical.canonicalize_chat_request`: `max_completion_tokens ?? max_tokens`; canonical value wins; nullish fallback; normalized to `max_completion_tokens` before hashing |
+| Unknown top-level fields | Accepted and ignored for validation/idempotency; `extra_body=` is available for forward-compatible callers |
+| Strict `stream_options` | Only boolean `include_usage`; `{}` valid; unknown/non-boolean values raise `RequestValidationError(code="invalid_stream_options")` |
+| Strict idempotency keys | 1–200 printable non-whitespace ASCII; local rejection uses `code="idempotency_key_required"` |
+| Single coded error envelope | `_errors.parse_error_body` / `build_api_error` parse `{error:{code,message,details?}}`; `APIError.details` preserves `details` |
+| 409 distinction | `idempotency_conflict` -> `IdempotencyConflictError` (never retried); `execution_in_progress` / `execution_already_processing` -> retry same key after delay; `terminal_outcome` -> `TerminalOutcomeError` (new key required) |
+| Post-admission `X-Request-Id` | Captured on every response and exposed on errors and `ResponseMeta.request_id`; used by recovery |
+| `inference_unavailable` | `InferenceUnavailableError`; definite pre-dispatch refusal, no automatic retry |
+| `inference_outcome_unknown` | Ambiguous recovery via same-key replay + request-status polling; never blind-restarted |
+| Terminal replay | Released/rejected executions raise `TerminalOutcomeError`; the SDK does not create a new key automatically |
+| SSE | `text/event-stream`, `private, no-store`, optional `UsageEvent`, `[DONE]` only after settlement; no SSE error frame; `reasoning_content` passthrough is exposed but not accumulated |
+| Request lookup | `client.requests.retrieve()`; canonical UUID errors are `400 invalid_id` |
+| Usage | `client.usage.list(from_date, to_date, key)` with authoritative `summary` and `data` |
+| Status | `client.status.retrieve()` -> `GET /api/v1/status` |
 
-## Known platform caveats at the inspected commit
+## Retry classification alignment
 
-- The gateway's current same-key/different-payload path can surface as a
-  generic 503 (`"The request could not be completed."`) when the conflict is
-  detected inside financial reservation, rather than a stable 409 error code.
-  The SDK's same-client local guard is deterministic. Cross-process conflicts
-  should use a fresh key per logical operation and treat generic 503s as
-  ambiguous. If DE-00A does not add a deterministic conflict code, document
-  this limitation in the public contract.
-- The request-status endpoint returns status/usage metadata, not the full
-  completion body. Recovery therefore uses same-key idempotent replay to
-  retrieve a completed response, not status polling alone.
-- A replay of a streaming request returns a non-SSE `chat.completion` once
-  settled. The SDK exposes this as a one-chunk replay (`replay=True`) rather
-  than re-executing.
+The DE-00A error catalogue is mapped in `_retry.py` and `_errors.py`:
 
-## Test fixtures to update
+- Same key after delay: 429 `rate_limit_exceeded` / `rate_limited` /
+  `concurrency_limit`; 503 `model_unavailable`, `serving_unavailable`,
+  `tokenizer_unavailable`, `streaming_unavailable`,
+  `completed_evidence_unavailable`, `reservation_unconfirmed`,
+  `service_unavailable`; 409 `execution_in_progress` and
+  `execution_already_processing`.
+- Never retry: 409 `idempotency_conflict` and `terminal_outcome`; 503
+  `inference_unavailable`; 503 `serving_revision_mismatch` (operator);
+  validation/auth/funding/permission errors.
+- Ambiguous recovery (no blind re-dispatch): `inference_outcome_unknown`,
+  unrecognized 503s, 408/500/502/504, and post-send transport failures.
 
-- `tests/mock_server.py` — stateful gateway double; update response shapes,
-  status names, and conflict behavior to match the frozen contract.
-- `tests/test_canonical.py` — canonical field set and validation.
-- `tests/test_resources.py` — typed response fields and query parameters.
-- `tests/test_retry_sync.py`, `tests/test_retry_async.py` — retryable and
-  ambiguous code lists; recovery state machine.
-- `tests/test_streaming.py` — SSE frame/terminal contract.
-- `tests/test_openai_compat.py` — only if the qualified wire contract still
-  claims OpenAI compatibility for the covered subset.
+The transport state machine itself is unchanged from the hand-qualified
+implementation: one logical operation identity, one idempotency key, exact
+canonical bytes across retries, replay-based recovery, bounded unresolved
+outcomes, and no blind stream restart.
 
-## Release checklist after freeze
+## Fixture values are not constants
 
-1. Re-run the full suite against the updated mock contract.
-2. Add contract tests against a staging/qualified endpoint (not production)
-   if credentials are made available.
-3. Update README compatibility notes to match the qualified surface.
-4. Keep the version pre-release until the qualified contract and packaging
+`fixtures/model-capabilities.json` records current implementation values
+(commercial 4096/32768, serving 8192/98304, reasoning budget 512). They are
+used in tests only. The SDK has no hardcoded output cap, context window,
+reasoning budget, or model identity; callers must use the discovered
+`capabilities.limits.*.effective/recommended` values and `model.id`.
+
+## Remaining follow-ups / decisions
+
+- `reasoning_content` remains an unstable backend passthrough (DE-00A-06).
+  It is exposed on messages/deltas but not accumulated or metered. Decide
+  later whether to persist/model it or strip it consistently.
+- Capability `effective`/`recommended` values are advisory; server
+  enforcement remains profile-based (DE-00A-05).
+- The public API has no idempotency-key lookup endpoint. Same-key/same-payload
+  retry remains the supported no-ID recovery mechanism.
+- Private/operator/internal OpenAPI documents remain inventory-grade and are
+  intentionally out of scope for this public SDK.
+- `streaming_unavailable` is classified as same-key retryable per the
+  catalogue. Retrying the identical streaming payload is safe; callers may
+  also choose to retry without streaming as a new logical request.
+
+## Test fixtures
+
+`tests/mock_server.py` mirrors the qualified contract: dynamic capabilities,
+strict coded errors, `X-Request-Id` on post-admission failures, terminal
+outcomes, idempotent replay, and SSE framing. The suite covers:
+
+- dynamic capability parsing and model lookup;
+- canonical/alias precedence and nullish fallback;
+- unknown top-level field handling and strict `stream_options`;
+- strict idempotency-key validation;
+- 409 conflict vs in-progress retry behavior and `X-Request-Id`;
+- terminal and refused outcomes without automatic retry;
+- same-key/payload recovery and replay without re-execution;
+- concurrent duplicate coalescing;
+- interrupted streams without blind restart;
+- `reasoning_content` passthrough without output/usage contamination.
+
+## Release checklist
+
+1. Keep the version pre-release until packaging and the qualified contract
    are approved; do not publish to PyPI from this tree.
-5. Apply the local-only CI commit (see README "CI status") with a
+2. Re-run the full suite on Python 3.10 and 3.12, ruff, dependency checks,
+   build, twine check, and clean-install smoke after any contract change.
+3. Apply the local-only CI commit (see README "CI status") with a
    workflow-scoped credential.

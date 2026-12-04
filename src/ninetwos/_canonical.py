@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ MAX_MESSAGES = 100
 MAX_CONTENT_LENGTH = 32_768
 MAX_STOP_SEQUENCES = 4
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
+# DE-00A: 1–200 printable, non-whitespace ASCII characters; no controls.
+_IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[\x21-\x7e]{1,200}$")
 
 
 @dataclass(frozen=True)
@@ -45,9 +48,11 @@ def new_idempotency_key() -> str:
 
 
 def validate_idempotency_key(key: str) -> str:
-    if not isinstance(key, str) or not key or len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+    if not isinstance(key, str) or not _IDEMPOTENCY_KEY_PATTERN.fullmatch(key):
         raise RequestValidationError(
-            f"idempotency_key must be a string of 1–{MAX_IDEMPOTENCY_KEY_LENGTH} characters."
+            "idempotency_key must be 1–200 printable, non-whitespace ASCII "
+            "characters (no spaces or control characters).",
+            code="idempotency_key_required",
         )
     return key
 
@@ -76,9 +81,14 @@ def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
 
 def _normalize_messages(messages: Any) -> list[dict[str, str]]:
     if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence):
-        raise RequestValidationError("messages must be a sequence of message objects.")
+        raise RequestValidationError(
+            "messages must be a sequence of message objects.", code="invalid_messages"
+        )
     if not 1 <= len(messages) <= MAX_MESSAGES:
-        raise RequestValidationError(f"messages must contain between 1 and {MAX_MESSAGES} entries.")
+        raise RequestValidationError(
+            f"messages must contain between 1 and {MAX_MESSAGES} entries.",
+            code="invalid_messages",
+        )
     normalized: list[dict[str, str]] = []
     for index, item in enumerate(messages):
         message = _require_mapping(item, f"messages[{index}]")
@@ -86,23 +96,29 @@ def _normalize_messages(messages: Any) -> list[dict[str, str]]:
         content = message.get("content")
         if role not in ("system", "user", "assistant"):
             raise RequestValidationError(
-                f"messages[{index}].role must be one of: system, user, assistant."
+                f"messages[{index}].role must be one of: system, user, assistant.",
+                code="invalid_message_role",
             )
         if not isinstance(content, str) or len(content) > MAX_CONTENT_LENGTH:
             raise RequestValidationError(
-                f"messages[{index}].content must be a string of at most {MAX_CONTENT_LENGTH} characters."
+                f"messages[{index}].content must be a string of at most {MAX_CONTENT_LENGTH} characters.",
+                code="invalid_message_content",
             )
-        # Unknown OpenAI message fields (name, tool_calls, ...) are outside the
-        # provisional contract. They are intentionally not sent or hashed.
+        # Unknown message fields are ignored by the gateway's validated
+        # canonical form, so they are not sent or hashed.
         normalized.append({"role": role, "content": content})
     return normalized
 
 
 def _normalize_stop(stop: Any) -> list[str]:
     if isinstance(stop, (str, bytes)) or not isinstance(stop, Sequence):
-        raise RequestValidationError("stop must be a sequence of at most 4 strings.")
+        raise RequestValidationError(
+            "stop must be a sequence of at most 4 strings.", code="invalid_stop"
+        )
     if len(stop) > MAX_STOP_SEQUENCES or not all(isinstance(item, str) for item in stop):
-        raise RequestValidationError("stop must be a sequence of at most 4 strings.")
+        raise RequestValidationError(
+            "stop must be a sequence of at most 4 strings.", code="invalid_stop"
+        )
     return list(stop)
 
 
@@ -110,7 +126,7 @@ def canonicalize_chat_request(
     *,
     model: Any,
     messages: Any,
-    max_completion_tokens: Any,
+    max_completion_tokens: Any = None,
     max_tokens: Any = None,
     temperature: Any = None,
     top_p: Any = None,
@@ -118,56 +134,96 @@ def canonicalize_chat_request(
     reasoning_effort: Any = None,
     stream: Any = False,
     stream_options: Any = None,
+    extra_body: Any = None,
 ) -> CanonicalRequest:
-    """Validate the supported subset and produce stable request bytes."""
+    """Validate the qualified request subset and produce stable bytes.
+
+    ``max_completion_tokens`` is canonical. ``max_tokens`` is a nullish-fallback
+    alias: a present non-null canonical value wins and is never replaced by the
+    alias. Unknown top-level fields (``extra_body``) are accepted but ignored
+    for validation and idempotency, matching the gateway.
+    """
 
     if not isinstance(model, str) or not model:
-        raise RequestValidationError("model must be a non-empty string.")
-    if max_tokens is not None:
-        if max_completion_tokens is not None:
-            raise RequestValidationError("Pass only one of max_completion_tokens or max_tokens.")
-        max_completion_tokens = max_tokens
+        raise RequestValidationError("model must be a non-empty string.", code="invalid_model")
+
+    if max_completion_tokens is not None:
+        resolved_max_tokens = max_completion_tokens
+    elif max_tokens is not None:
+        resolved_max_tokens = max_tokens
+    else:
+        raise RequestValidationError(
+            "max_completion_tokens (or max_tokens) is required.",
+            code="invalid_max_completion_tokens",
+        )
     if (
-        not isinstance(max_completion_tokens, int)
-        or isinstance(max_completion_tokens, bool)
-        or max_completion_tokens < 1
+        not isinstance(resolved_max_tokens, int)
+        or isinstance(resolved_max_tokens, bool)
+        or resolved_max_tokens < 1
     ):
-        raise RequestValidationError("max_completion_tokens must be a positive integer.")
-    if not isinstance(stream, bool):
-        raise RequestValidationError("stream must be a boolean.")
+        raise RequestValidationError(
+            "max_completion_tokens must be a positive integer.",
+            code="invalid_max_completion_tokens",
+        )
+    if extra_body is not None and not isinstance(extra_body, Mapping):
+        raise RequestValidationError("extra_body must be an object.", code="invalid_request")
 
     payload: dict[str, Any] = {
         "model": model,
         "messages": _normalize_messages(messages),
-        "max_completion_tokens": max_completion_tokens,
-        "stream": stream,
+        "max_completion_tokens": resolved_max_tokens,
+        "stream": stream is True,
     }
 
     if temperature is not None:
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-            raise RequestValidationError("temperature must be a number between 0 and 2.")
+            raise RequestValidationError(
+                "temperature must be a number between 0 and 2.", code="invalid_temperature"
+            )
         if not 0 <= float(temperature) <= 2:
-            raise RequestValidationError("temperature must be a number between 0 and 2.")
+            raise RequestValidationError(
+                "temperature must be a number between 0 and 2.", code="invalid_temperature"
+            )
         payload["temperature"] = temperature
     if top_p is not None:
         if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
-            raise RequestValidationError("top_p must be a number between 0 and 1.")
+            raise RequestValidationError(
+                "top_p must be a number between 0 and 1.", code="invalid_top_p"
+            )
         if not 0 <= float(top_p) <= 1:
-            raise RequestValidationError("top_p must be a number between 0 and 1.")
+            raise RequestValidationError(
+                "top_p must be a number between 0 and 1.", code="invalid_top_p"
+            )
         payload["top_p"] = top_p
     if stop is not None:
         payload["stop"] = _normalize_stop(stop)
     if reasoning_effort is not None:
         if reasoning_effort not in ("low", "xhigh"):
-            raise RequestValidationError("reasoning_effort must be 'low' or 'xhigh'.")
+            raise RequestValidationError(
+                "reasoning_effort must be 'low' or 'xhigh'.",
+                code="invalid_reasoning_effort",
+            )
         payload["reasoning_effort"] = reasoning_effort
     if stream_options is not None:
-        options = _require_mapping(stream_options, "stream_options")
+        if not isinstance(stream_options, Mapping):
+            raise RequestValidationError(
+                "stream_options must be an object.", code="invalid_stream_options"
+            )
+        options = stream_options
+        unknown = set(options) - {"include_usage"}
+        if unknown:
+            raise RequestValidationError(
+                "stream_options accepts only the boolean include_usage property.",
+                code="invalid_stream_options",
+            )
         normalized_options: dict[str, Any] = {}
         if "include_usage" in options:
             include_usage = options["include_usage"]
             if not isinstance(include_usage, bool):
-                raise RequestValidationError("stream_options.include_usage must be a boolean.")
+                raise RequestValidationError(
+                    "stream_options.include_usage must be a boolean.",
+                    code="invalid_stream_options",
+                )
             normalized_options["include_usage"] = include_usage
         payload["stream_options"] = normalized_options
 

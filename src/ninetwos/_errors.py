@@ -31,6 +31,7 @@ class ErrorDetail:
     status_code: int | None
     request_id: str | None
     retry_after: float | None
+    details: Mapping[str, Any] | None = None
     body: Any = field(default=None, repr=False)
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
@@ -48,6 +49,7 @@ class APIError(NinetwosError):
         status_code: int | None = None,
         request_id: str | None = None,
         retry_after: float | None = None,
+        details: Mapping[str, Any] | None = None,
         body: Any = None,
         headers: Mapping[str, str] | None = None,
         operation: ResponseMeta | None = None,
@@ -62,6 +64,7 @@ class APIError(NinetwosError):
         self.status_code = status_code
         self.request_id = request_id or (operation.request_id if operation else None)
         self.retry_after = retry_after
+        self.details = dict(details) if isinstance(details, Mapping) else None
         self.body = body
         self.headers = dict(headers or {})
         self.operation = operation
@@ -86,6 +89,7 @@ class APIError(NinetwosError):
             status_code=self.status_code,
             request_id=self.request_id,
             retry_after=self.retry_after,
+            details=self.details,
             body=self.body,
             headers=self.headers,
         )
@@ -119,7 +123,12 @@ class APIResponseError(APIError):
 
 
 class RequestValidationError(NinetwosError, ValueError):
-    """Local validation of the provisional request contract failed."""
+    """Local validation of the qualified request contract failed."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
 
 
 class BadRequestError(APIStatusError):
@@ -172,6 +181,19 @@ class RequestInProgressError(ConflictError):
         super().__init__(message, **kwargs)
 
 
+class TerminalOutcomeError(ConflictError):
+    """The execution reached a released/rejected terminal state.
+
+    A same-key retry cannot resume it. A genuinely new logical request must
+    use a new idempotency key.
+    """
+
+    def __init__(self, message: str, **kwargs: Any) -> None:
+        kwargs.setdefault("code", "terminal_outcome")
+        kwargs.setdefault("status_code", 409)
+        super().__init__(message, **kwargs)
+
+
 class RequestTooLargeError(APIStatusError):
     pass
 
@@ -194,6 +216,15 @@ class BadGatewayError(APIStatusError):
 
 class ServiceUnavailableError(APIStatusError):
     pass
+
+
+class InferenceUnavailableError(ServiceUnavailableError):
+    """Definite pre-dispatch refusal; the reservation was released."""
+
+    def __init__(self, message: str, **kwargs: Any) -> None:
+        kwargs.setdefault("code", "inference_unavailable")
+        kwargs.setdefault("status_code", 503)
+        super().__init__(message, **kwargs)
 
 
 class GatewayTimeoutError(APIStatusError):
@@ -300,6 +331,8 @@ _STATUS_ERRORS: dict[int, type[APIStatusError]] = {
 _CODE_ERRORS: dict[str, type[APIError]] = {
     "execution_in_progress": RequestInProgressError,
     "execution_already_processing": RequestInProgressError,
+    "terminal_outcome": TerminalOutcomeError,
+    "inference_unavailable": InferenceUnavailableError,
     "idempotency_conflict": IdempotencyConflictError,
     "idempotency_key_reuse": IdempotencyConflictError,
     "idempotency_key_reused": IdempotencyConflictError,
@@ -318,8 +351,10 @@ def error_class_for(status_code: int | None, code: str | None) -> type[APIError]
     return APIStatusError
 
 
-def parse_error_body(body: Any) -> tuple[str, str | None, str | None, str | None]:
-    """Extract ``message/code/type/param`` from known server error shapes."""
+def parse_error_body(
+    body: Any,
+) -> tuple[str, str | None, str | None, str | None, Mapping[str, Any] | None]:
+    """Extract ``message/code/type/param/details`` from the coded envelope."""
 
     if isinstance(body, Mapping):
         error = body.get("error")
@@ -328,20 +363,22 @@ def parse_error_body(body: Any) -> tuple[str, str | None, str | None, str | None
             code = error.get("code")
             type_ = error.get("type")
             param = error.get("param")
+            details = error.get("details")
             return (
                 message if isinstance(message, str) and message else "The request could not be completed.",
                 code if isinstance(code, str) else None,
                 type_ if isinstance(type_, str) else None,
                 param if isinstance(param, str) else None,
+                details if isinstance(details, Mapping) else None,
             )
         if isinstance(error, str) and error:
-            return error, None, None, None
+            return error, None, None, None, None
         message = body.get("message")
         if isinstance(message, str) and message:
-            return message, None, None, None
+            return message, None, None, None, None
     if isinstance(body, str) and body.strip():
-        return body.strip()[:1000], None, None, None
-    return "The request could not be completed.", None, None, None
+        return body.strip()[:1000], None, None, None, None
+    return "The request could not be completed.", None, None, None, None
 
 
 def build_api_error(
@@ -357,13 +394,14 @@ def build_api_error(
 ) -> APIError:
     """Create the most specific normalized error for a response."""
 
-    message, code, type_, param = parse_error_body(body)
+    message, code, type_, param, details = parse_error_body(body)
     cls = error_class_for(status_code, code)
     kwargs: dict[str, Any] = {
         "code": code,
         "type": type_,
         "param": param,
         "status_code": status_code,
+        "details": details,
         "request_id": request_id,
         "retry_after": retry_after,
         "body": body,
@@ -380,6 +418,7 @@ def build_api_error(
             request_status=None,
             status_code=status_code,
             retry_after=retry_after,
+            details=details,
             body=body,
             headers=headers,
             retryable=False,

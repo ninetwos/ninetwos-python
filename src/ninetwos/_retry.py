@@ -24,26 +24,33 @@ from enum import Enum
 
 import httpx
 
-# 503 codes for which the gateway explicitly did not dispatch GPU work, or
-# refused before execution. Retrying the same logical operation is safe.
+# DE-00A retry classes that permit retrying the same key/payload. These are
+# pre-dispatch refusals or conditions where the gateway explicitly retains
+# the reservation for a same-key retry. A same-key retry is always safe:
+# the gateway either resumes, replays, or reports the current state.
 PRE_DISPATCH_RETRY_CODES = frozenset(
     {
         "model_unavailable",
         "serving_unavailable",
-        "serving_revision_mismatch",
         "tokenizer_unavailable",
-        "inference_unavailable",  # serving refusal, no execution
+        "streaming_unavailable",
         "capacity_exhausted",
+        "completed_evidence_unavailable",
+        "reservation_unconfirmed",
+        "service_unavailable",
     }
 )
 
-# 503 codes that are terminal configuration/capability decisions, not
-# transient failures. Retrying would only repeat the same refusal.
+# 503 codes that require caller/operator action rather than an automatic
+# retry. inference_unavailable is a definite pre-dispatch refusal whose
+# reservation was released; the same key is terminal (use a new key for a
+# genuinely new logical request).
 NON_RETRYABLE_503_CODES = frozenset(
     {
         "capability_denied",
-        "streaming_unavailable",
         "model_not_authorized",
+        "serving_revision_mismatch",
+        "inference_unavailable",
     }
 )
 
@@ -145,8 +152,11 @@ def classify_status(
         # Rate/concurrency limits are explicit pre-dispatch refusals.
         return RetryDecision.RETRY
     if status_code == 409:
-        if code == "execution_in_progress":
-            return RetryDecision.DUPLICATE
+        # In-progress/processing duplicates are retryable with the SAME key
+        # after a delay. idempotency_conflict and terminal_outcome are not
+        # retried: the former never dispatches, the latter requires a new key.
+        if code in ("execution_in_progress", "execution_already_processing"):
+            return RetryDecision.RETRY
         return RetryDecision.NONE
     if status_code == 408:
         return RetryDecision.RECOVER

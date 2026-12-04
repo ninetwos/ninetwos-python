@@ -11,9 +11,12 @@ from mock_server import MockServer
 from ninetwos import (
     BadRequestError,
     IdempotencyConflictError,
+    InferenceUnavailableError,
     OutcomeUnknownError,
+    RateLimitError,
     RequestInProgressError,
     ServiceUnavailableError,
+    TerminalOutcomeError,
 )
 
 MESSAGES = [{"role": "user", "content": "Hi"}]
@@ -312,3 +315,128 @@ def test_terminal_failed_status_is_not_replayed(client, server: MockServer):
     assert caught.value.code == "execution_failed"
     assert server.executions == 1
     assert server.chat_posts == 2
+
+def test_idempotency_conflict_is_never_retried(client, server: MockServer):
+    server.http_error_sequence.append(
+        (
+            409,
+            {
+                "error": {
+                    "code": "idempotency_conflict",
+                    "message": "This Idempotency-Key was already used with a different request payload.",
+                }
+            },
+            {},
+        )
+    )
+    with pytest.raises(IdempotencyConflictError) as caught:
+        create(client, idempotency_key="conflict-no-retry")
+
+    assert caught.value.code == "idempotency_conflict"
+    assert server.chat_posts == 1
+    assert server.executions == 0
+
+
+@pytest.mark.parametrize("code", ["execution_in_progress", "execution_already_processing"])
+def test_in_progress_409_is_retried_with_same_key_and_payload(
+    client, server: MockServer, code: str
+):
+    server.http_error_sequence.append(
+        (
+            409,
+            {"error": {"code": code, "message": "In progress."}},
+            {"X-Request-Id": "req-in-progress"},
+        )
+    )
+    result = create(client, idempotency_key=f"{code}-key")
+
+    assert result.output_text == "Hello"
+    assert server.chat_posts == 2
+    assert server.executions == 1
+    assert set(server.idempotency_keys_seen) == {f"{code}-key"}
+    assert len(set(server.payloads_seen)) == 1
+
+
+def test_in_progress_409_exposes_request_id_when_retries_exhausted(server: MockServer):
+    client = make_sync_client(server, max_retries=0)
+    server.http_error_sequence.append(
+        (
+            409,
+            {"error": {"code": "execution_in_progress", "message": "In progress."}},
+            {"X-Request-Id": "req-in-progress"},
+        )
+    )
+    with pytest.raises(RequestInProgressError) as caught:
+        create(client, idempotency_key="in-progress-no-retry")
+
+    assert caught.value.request_id == "req-in-progress"
+    assert server.chat_posts == 1
+
+
+def test_terminal_outcome_is_not_retried(client, server: MockServer):
+    server.http_error_sequence.append(
+        (
+            409,
+            {
+                "error": {
+                    "code": "terminal_outcome",
+                    "message": "This execution has reached a terminal outcome.",
+                }
+            },
+            {},
+        )
+    )
+    with pytest.raises(TerminalOutcomeError) as caught:
+        create(client, idempotency_key="terminal-key")
+
+    assert caught.value.code == "terminal_outcome"
+    assert server.chat_posts == 1
+
+
+def test_inference_unavailable_is_not_retried(client, server: MockServer):
+    server.http_error_sequence.append(
+        (
+            503,
+            {
+                "error": {
+                    "code": "inference_unavailable",
+                    "message": "Inference backend is temporarily unavailable.",
+                }
+            },
+            {"X-Request-Id": "req-refused"},
+        )
+    )
+    with pytest.raises(InferenceUnavailableError) as caught:
+        create(client, idempotency_key="refused-key")
+
+    assert caught.value.code == "inference_unavailable"
+    assert caught.value.request_id == "req-refused"
+    assert server.chat_posts == 1
+
+
+def test_post_reservation_concurrency_error_carries_request_id(server: MockServer):
+    client = make_sync_client(server, max_retries=0)
+    server.http_error_sequence.append(
+        (
+            429,
+            {"error": {"code": "concurrency_limit", "message": "Too many concurrent requests."}},
+            {"X-Request-Id": "req-concurrency"},
+        )
+    )
+    with pytest.raises(RateLimitError) as caught:
+        create(client, idempotency_key="concurrency-key")
+
+    assert caught.value.request_id == "req-concurrency"
+    assert server.chat_posts == 1
+
+
+def test_terminal_outcome_during_recovery_is_not_replayed(client, server: MockServer):
+    server.drop_after_dispatch = 1
+    server.state_after_drop = "released"
+
+    with pytest.raises(TerminalOutcomeError) as caught:
+        create(client, idempotency_key="terminal-recovery-key")
+
+    assert caught.value.code == "terminal_outcome"
+    assert server.executions == 1
+    assert server.chat_posts == 2  # original + one replay that reported terminal

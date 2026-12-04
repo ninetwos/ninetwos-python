@@ -1,21 +1,21 @@
-"""NINETWO Python SDK (pre-release, provisional DE-01A contract).
+"""NINETWO Python SDK (pre-release, DE-00A qualified contract).
 
 Quick start::
 
     from ninetwos import Ninetwos
 
     with Ninetwos(api_key="ntw_...", base_url="https://api.ninetwos.com") as client:
-        models = client.models.list()
+        model = client.models.list().data[0]
         result = client.chat.completions.create(
-            model="zuv-0.5",
+            model=model.id,
             messages=[{"role": "user", "content": "Hello"}],
-            max_completion_tokens=128,
+            max_completion_tokens=model.recommended_max_completion_tokens or 128,
         )
         print(result.output_text)
 
-The public resource interfaces are provisional until DE-00A freezes the
-qualified contract. Retry, idempotency, streaming and recovery semantics are
-the stable core of this implementation.
+Model identity and limits come from ``GET /v1/models`` capabilities. Retry,
+idempotency, streaming and recovery semantics are the stable core of this
+implementation.
 """
 
 from ._client import AsyncNinetwos, Ninetwos
@@ -32,6 +32,7 @@ from ._errors import (
     ErrorDetail,
     GatewayTimeoutError,
     IdempotencyConflictError,
+    InferenceUnavailableError,
     InsufficientFundsError,
     InternalServerError,
     NinetwosError,
@@ -46,6 +47,7 @@ from ._errors import (
     ServiceUnavailableError,
     StreamInterruptedError,
     StreamProtocolError,
+    TerminalOutcomeError,
     UnexpectedResponseError,
     UnprocessableEntityError,
 )
@@ -62,6 +64,8 @@ from ._types import (
     ChatCompletionRequest,
     ChatMessage,
     CompletionUsage,
+    ContextWindowLimits,
+    MaxOutputTokensLimits,
     MeteringEvidence,
     MeteringModel,
     MeteringOutcome,
@@ -69,6 +73,9 @@ from ._types import (
     MeteringRecord,
     MeteringUsage,
     Model,
+    ModelCapabilities,
+    ModelFeatures,
+    ModelLimits,
     ModelList,
     ModelPricing,
     ReasoningEffort,
@@ -76,6 +83,7 @@ from ._types import (
     RequestStatus,
     ResponseMeta,
     Role,
+    ServiceStatus,
     StreamOptions,
     UsageList,
     UsageSummary,
@@ -107,11 +115,14 @@ __all__ = [
     "ChatMessage",
     "CompletionUsage",
     "ConflictError",
+    "ContextWindowLimits",
     "ErrorDetail",
     "GatewayTimeoutError",
     "IdempotencyConflictError",
+    "InferenceUnavailableError",
     "InsufficientFundsError",
     "InternalServerError",
+    "MaxOutputTokensLimits",
     "MeteringEvidence",
     "MeteringModel",
     "MeteringOutcome",
@@ -120,6 +131,9 @@ __all__ = [
     "MeteringUsage",
     # response types
     "Model",
+    "ModelCapabilities",
+    "ModelFeatures",
+    "ModelLimits",
     "ModelList",
     "ModelPricing",
     # clients
@@ -141,12 +155,14 @@ __all__ = [
     "ResponseMeta",
     "RetryPolicy",
     "Role",
+    "ServiceStatus",
     "ServiceUnavailableError",
     # streams
     "Stream",
     "StreamInterruptedError",
     "StreamOptions",
     "StreamProtocolError",
+    "TerminalOutcomeError",
     "UnexpectedResponseError",
     "UnprocessableEntityError",
     "UsageList",

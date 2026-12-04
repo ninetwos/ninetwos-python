@@ -3,7 +3,7 @@
 Streaming has stricter retry semantics than ordinary requests: once response
 headers or bytes have been received, the SDK never restarts the operation.
 ``close()`` (or leaving a context manager) is a *local abort* only. There is
-no public cancellation endpoint in the provisional contract; the server may
+no public cancellation endpoint in the qualified contract; the server may
 continue executing and may settle usage. Callers must use
 ``client.requests.retrieve(request_id)`` and ``client.usage.list()`` for the
 authoritative server-side outcome.

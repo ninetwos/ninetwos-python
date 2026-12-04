@@ -1,10 +1,9 @@
-"""Typed request/response models for the provisional NINETWO API contract.
+"""Typed request/response models for the DE-00A qualified NINETWO API.
 
-DE-00A is still being qualified. These models intentionally preserve unknown
-server fields in ``raw`` so that a contract change does not discard data.
-Response models are deliberately independent of the transport layer: the
-qualified contract can be integrated by changing this module and the request
-canonicalizer without touching retry/recovery semantics.
+Models preserve unknown server fields in ``raw`` so additive contract changes
+do not discard data. They are deliberately independent of the transport
+layer: contract updates can be made here and in the request canonicalizer
+without touching the hand-qualified retry/recovery semantics.
 """
 
 from __future__ import annotations
@@ -46,14 +45,16 @@ class StreamOptions(TypedDict, total=False):
 class ChatCompletionRequest(TypedDict, total=False):
     """Request body accepted by ``chat.completions.create``.
 
-    ``model``, ``messages`` and ``max_completion_tokens`` are required by the
-    current gateway. Optional fields mirror the server's validated subset.
-    Unknown OpenAI fields are intentionally not part of this provisional type.
+    ``model`` and ``messages`` are required. Supply ``max_completion_tokens``
+    (canonical) or ``max_tokens`` (compatibility alias); the canonical value
+    wins when both are present. Unknown top-level fields are ignored by the
+    gateway, while ``stream_options`` accepts only ``include_usage``.
     """
 
     model: Required[str]
     messages: Required[Sequence[ChatMessage]]
-    max_completion_tokens: Required[int]
+    max_completion_tokens: NotRequired[int]
+    max_tokens: NotRequired[int]
     temperature: NotRequired[float]
     top_p: NotRequired[float]
     stop: NotRequired[Sequence[str]]
@@ -84,6 +85,10 @@ def _int(value: Any, default: int = 0) -> int:
 
 def _opt_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _opt_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 @dataclass(frozen=True)
@@ -120,23 +125,143 @@ class ModelPricing:
 
 
 @dataclass(frozen=True)
+class ContextWindowLimits:
+    profile: int | None
+    serving: int | None
+    effective: int | None
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ContextWindowLimits:
+        return cls(
+            profile=_opt_int(value.get("profile")),
+            serving=_opt_int(value.get("serving")),
+            effective=_opt_int(value.get("effective")),
+        )
+
+
+@dataclass(frozen=True)
+class MaxOutputTokensLimits:
+    profile: int | None
+    serving: int | None
+    effective: int | None
+    recommended: int | None
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> MaxOutputTokensLimits:
+        return cls(
+            profile=_opt_int(value.get("profile")),
+            serving=_opt_int(value.get("serving")),
+            effective=_opt_int(value.get("effective")),
+            recommended=_opt_int(value.get("recommended")),
+        )
+
+
+@dataclass(frozen=True)
+class ModelLimits:
+    context_window: ContextWindowLimits
+    max_output_tokens: MaxOutputTokensLimits
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ModelLimits:
+        context_window = value.get("context_window")
+        max_output_tokens = value.get("max_output_tokens")
+        return cls(
+            context_window=ContextWindowLimits.from_dict(
+                context_window if isinstance(context_window, Mapping) else {}
+            ),
+            max_output_tokens=MaxOutputTokensLimits.from_dict(
+                max_output_tokens if isinstance(max_output_tokens, Mapping) else {}
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class ModelFeatures:
+    streaming: bool | None
+    cancellation: bool | None
+    execution_lookup: bool | None
+    tool_calls: bool | None
+    reasoning_effort: str | None
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ModelFeatures:
+        return cls(
+            streaming=_opt_bool(value.get("streaming")),
+            cancellation=_opt_bool(value.get("cancellation")),
+            execution_lookup=_opt_bool(value.get("execution_lookup")),
+            tool_calls=_opt_bool(value.get("tool_calls")),
+            reasoning_effort=_opt_str(value.get("reasoning_effort")),
+        )
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Versioned dynamic capability projection from ``GET /v1/models``."""
+
+    version: str
+    limits: ModelLimits
+    features: ModelFeatures
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ModelCapabilities:
+        limits = value.get("limits")
+        features = value.get("features")
+        return cls(
+            version=_str(value.get("version")),
+            limits=ModelLimits.from_dict(limits if isinstance(limits, Mapping) else {}),
+            features=ModelFeatures.from_dict(features if isinstance(features, Mapping) else {}),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
 class Model:
     id: str
     object: str
     owned_by: str
+    capabilities: ModelCapabilities | None = None
     pricing: ModelPricing | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> Model:
         pricing = value.get("pricing")
+        capabilities = value.get("capabilities")
         return cls(
             id=_str(value.get("id")),
             object=_str(value.get("object"), "model"),
             owned_by=_str(value.get("owned_by")),
+            capabilities=(
+                ModelCapabilities.from_dict(capabilities)
+                if isinstance(capabilities, Mapping)
+                else None
+            ),
             pricing=ModelPricing.from_dict(pricing) if isinstance(pricing, Mapping) else None,
             raw=dict(value),
         )
+
+    @property
+    def recommended_max_completion_tokens(self) -> int | None:
+        """Dynamic safe output cap from discovery; never a protocol constant."""
+
+        if self.capabilities is None:
+            return None
+        return self.capabilities.limits.max_output_tokens.recommended
+
+    @property
+    def effective_context_window(self) -> int | None:
+        """Dynamic safe context window from discovery."""
+
+        if self.capabilities is None:
+            return None
+        return self.capabilities.limits.context_window.effective
+
+    @property
+    def supports_streaming(self) -> bool | None:
+        if self.capabilities is None:
+            return None
+        return self.capabilities.features.streaming
 
 
 @dataclass(frozen=True)
@@ -190,14 +315,16 @@ class CompletionUsage:
 @dataclass(frozen=True)
 class ChatCompletionMessage:
     role: str
-    content: str
+    content: str | None
+    reasoning_content: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> ChatCompletionMessage:
         return cls(
             role=_str(value.get("role"), "assistant"),
-            content=_str(value.get("content")),
+            content=_opt_str(value.get("content")),
+            reasoning_content=_opt_str(value.get("reasoning_content")),
             raw=dict(value),
         )
 
@@ -261,13 +388,14 @@ class ChatCompletion:
     def output_text(self) -> str:
         """Convenience concatenation of assistant text (never a usage source)."""
 
-        return "".join(choice.message.content for choice in self.choices)
+        return "".join(choice.message.content or "" for choice in self.choices)
 
 
 @dataclass(frozen=True)
 class ChatCompletionDelta:
     role: str | None
     content: str | None
+    reasoning_content: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -275,6 +403,7 @@ class ChatCompletionDelta:
         return cls(
             role=_opt_str(value.get("role")),
             content=_opt_str(value.get("content")),
+            reasoning_content=_opt_str(value.get("reasoning_content")),
             raw=dict(value),
         )
 
@@ -327,6 +456,25 @@ class ChatCompletionChunk:
     @property
     def output_text(self) -> str:
         return "".join(choice.delta.content or "" for choice in self.choices)
+
+
+@dataclass(frozen=True)
+class ServiceStatus:
+    """Response from the metered ``GET /api/v1/status`` diagnostic probe."""
+
+    service: str
+    status: str
+    meta: ResponseMeta | None = field(default=None, repr=False)
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any], meta: ResponseMeta | None = None) -> ServiceStatus:
+        return cls(
+            service=_str(value.get("service")),
+            status=_str(value.get("status")),
+            meta=meta,
+            raw=dict(value),
+        )
 
 
 @dataclass(frozen=True)

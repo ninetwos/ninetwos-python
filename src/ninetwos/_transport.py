@@ -34,10 +34,12 @@ from ._errors import (
     APITimeoutError,
     AuthenticationError,
     IdempotencyConflictError,
+    InferenceUnavailableError,
     OutcomeUnknownError,
     RequestInProgressError,
     RequestValidationError,
     ServiceUnavailableError,
+    TerminalOutcomeError,
     UnexpectedResponseError,
     build_api_error,
     parse_error_body,
@@ -51,7 +53,7 @@ from ._retry import (
     sleep_for_retry,
 )
 from ._streaming import AsyncStream, Stream
-from ._types import ChatCompletion, ModelList, RequestState, ResponseMeta, UsageList
+from ._types import ChatCompletion, ModelList, RequestState, ResponseMeta, ServiceStatus, UsageList
 from ._version import __version__
 
 DEFAULT_BASE_URL = "https://api.ninetwos.com"
@@ -268,7 +270,7 @@ class _BaseTransport:
         stream: bool,
     ) -> APIError:
         body = self._decode_error_body(response)
-        _, code, _, _ = parse_error_body(body)
+        _, code, _, _, _ = parse_error_body(body)
         decision = classify_status(
             response.status_code,
             code=code,
@@ -408,6 +410,10 @@ class SyncTransport(_BaseTransport):
     def models(self, *, timeout: float | httpx.Timeout | None = None) -> ModelList:
         data, meta = self._get_json("/v1/models", timeout=timeout)
         return ModelList.from_dict(data, meta)
+
+    def status(self, *, timeout: float | httpx.Timeout | None = None) -> ServiceStatus:
+        data, meta = self._get_json("/api/v1/status", timeout=timeout)
+        return ServiceStatus.from_dict(data, meta)
 
     def request_state(
         self, request_id: str, *, timeout: float | httpx.Timeout | None = None
@@ -660,7 +666,7 @@ class SyncTransport(_BaseTransport):
                 if exc.request_id:
                     request_id = exc.request_id
                     self._remember_request_id(operation, request_id)
-            except IdempotencyConflictError:
+            except (IdempotencyConflictError, TerminalOutcomeError, InferenceUnavailableError):
                 raise
             except OutcomeUnknownError as exc:
                 if exc.request_id:
@@ -962,6 +968,10 @@ class AsyncTransport(_BaseTransport):
         data, meta = await self._get_json("/v1/models", timeout=timeout)
         return ModelList.from_dict(data, meta)
 
+    async def status(self, *, timeout: float | httpx.Timeout | None = None) -> ServiceStatus:
+        data, meta = await self._get_json("/api/v1/status", timeout=timeout)
+        return ServiceStatus.from_dict(data, meta)
+
     async def request_state(
         self, request_id: str, *, timeout: float | httpx.Timeout | None = None
     ) -> RequestState:
@@ -1200,7 +1210,7 @@ class AsyncTransport(_BaseTransport):
                 if exc.request_id:
                     request_id = exc.request_id
                     self._remember_request_id(operation, request_id)
-            except IdempotencyConflictError:
+            except (IdempotencyConflictError, TerminalOutcomeError, InferenceUnavailableError):
                 raise
             except OutcomeUnknownError as exc:
                 if exc.request_id:

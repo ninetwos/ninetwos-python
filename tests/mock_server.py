@@ -99,6 +99,7 @@ class MockServer:
         self.unknown_includes_request_id = True
         self.http_error_sequence: list[tuple[int, dict[str, Any], dict[str, str]]] = []
         self.response_text = "Hello"
+        self.reasoning_content: str | None = None
         self.prompt_tokens = 3
         self.completion_tokens = 2
         self.stream_text_parts: list[str] | None = None
@@ -112,11 +113,34 @@ class MockServer:
                 {
                     "id": "zuv-0.5",
                     "object": "model",
-                    "owned_by": "NINETWO's",
+                    "owned_by": "NINETWO’s",
                     "pricing": {
                         "currency": "USD",
                         "input_per_million_tokens": "$1.25",
                         "output_per_million_tokens": "$2.85",
+                    },
+                    "capabilities": {
+                        "version": "1",
+                        "limits": {
+                            "context_window": {
+                                "profile": 32768,
+                                "serving": 98304,
+                                "effective": 32768,
+                            },
+                            "max_output_tokens": {
+                                "profile": 4096,
+                                "serving": 8192,
+                                "effective": 4096,
+                                "recommended": 4096,
+                            },
+                        },
+                        "features": {
+                            "streaming": True,
+                            "cancellation": True,
+                            "execution_lookup": True,
+                            "tool_calls": False,
+                            "reasoning_effort": None,
+                        },
                     },
                 }
             ],
@@ -196,6 +220,12 @@ class MockServer:
                 return httpx.Response(status, json=payload, headers=headers)
         if request.url.path == "/v1/models":
             return httpx.Response(200, json=self.models_payload)
+        if request.url.path == "/api/v1/status":
+            return httpx.Response(
+                200,
+                json={"service": "ninetwos-platform", "status": "ok"},
+                headers={"Cache-Control": "private, no-store"},
+            )
         if request.url.path == "/v1/usage":
             return httpx.Response(200, json=self.usage_payload)
         if request.url.path.startswith("/v1/requests/"):
@@ -274,6 +304,17 @@ class MockServer:
 
     def _replay_locked(self, record: Record) -> httpx.Response:
         self.replays += 1
+        if record.state in ("released", "rejected"):
+            return httpx.Response(
+                409,
+                json={
+                    "error": {
+                        "code": "terminal_outcome",
+                        "message": "This execution has reached a terminal outcome.",
+                    }
+                },
+                headers={"X-Request-Id": record.request_id},
+            )
         if record.state == "completed" and record.response is not None:
             return httpx.Response(
                 200, json=record.response, headers={"X-Request-Id": record.request_id}
@@ -362,7 +403,15 @@ class MockServer:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": self.response_text},
+                    "message": {
+                        "role": "assistant",
+                        "content": self.response_text,
+                        **(
+                            {"reasoning_content": self.reasoning_content}
+                            if self.reasoning_content is not None
+                            else {}
+                        ),
+                    },
                     "finish_reason": "stop",
                 }
             ],
@@ -381,14 +430,17 @@ class MockServer:
         prompt = self.prompt_tokens
         completion = self.completion_tokens
         events: list[bytes] = []
-        for part in parts:
+        for index, part in enumerate(parts):
+            delta: dict[str, Any] = {"role": "assistant", "content": part}
+            if index == 0 and self.reasoning_content is not None:
+                delta["reasoning_content"] = self.reasoning_content
             chunk = {
                 "id": record.request_id,
                 "object": "chat.completion.chunk",
                 "created": record.created,
                 "model": request_json.get("model", "zuv-0.5"),
                 "choices": [
-                    {"index": 0, "delta": {"role": "assistant", "content": part}, "finish_reason": None}
+                    {"index": 0, "delta": delta, "finish_reason": None}
                 ],
             }
             events.append(f"data: {json.dumps(chunk)}\n\n".encode())

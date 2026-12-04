@@ -79,3 +79,53 @@ def test_idempotency_key_validation():
     with pytest.raises(RequestValidationError):
         validate_idempotency_key("k" * 201)
     assert len(new_idempotency_key()) == 36
+
+def test_max_tokens_alias_precedence_and_nullish_fallback():
+    assert make(max_completion_tokens=100, max_tokens=200).payload["max_completion_tokens"] == 100
+    assert make(max_completion_tokens=None, max_tokens=100).payload["max_completion_tokens"] == 100
+    with pytest.raises(RequestValidationError) as caught:
+        make(max_completion_tokens=None, max_tokens=None)
+    assert caught.value.code == "invalid_max_completion_tokens"
+    with pytest.raises(RequestValidationError) as caught:
+        make(max_completion_tokens=0, max_tokens=100)
+    assert caught.value.code == "invalid_max_completion_tokens"
+    with pytest.raises(RequestValidationError) as caught:
+        make(max_completion_tokens="100", max_tokens=100)
+    assert caught.value.code == "invalid_max_completion_tokens"
+
+
+def test_unknown_top_level_fields_are_ignored_for_canonical_identity():
+    baseline = make()
+    with_extra = make(extra_body={"future_field": {"nested": True}, "max_tokens": 999})
+    assert with_extra.body == baseline.body
+    assert with_extra.sha256 == baseline.sha256
+
+
+def test_stream_options_is_strict():
+    with pytest.raises(RequestValidationError) as caught:
+        make(stream_options={"include_usage": True, "unknown": 1})
+    assert caught.value.code == "invalid_stream_options"
+    with pytest.raises(RequestValidationError) as caught:
+        make(stream_options={"include_usage": "yes"})
+    assert caught.value.code == "invalid_stream_options"
+    assert make(stream_options={}).payload["stream_options"] == {}
+
+
+def test_only_literal_true_enables_streaming():
+    assert make(stream=True).payload["stream"] is True
+    assert make(stream=1).payload["stream"] is False
+    assert make(stream="true").payload["stream"] is False
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["", " ", "abc def", " abc", "abc\n", "a\tb", "k" * 201, "ké"],
+)
+def test_idempotency_key_rejects_whitespace_controls_and_non_ascii(key):
+    with pytest.raises(RequestValidationError) as caught:
+        validate_idempotency_key(key)
+    assert caught.value.code == "idempotency_key_required"
+
+
+def test_idempotency_key_accepts_printable_non_whitespace_ascii():
+    assert validate_idempotency_key("!~abc-123_XYZ") == "!~abc-123_XYZ"

@@ -1,8 +1,7 @@
-"""Typed synchronous and asynchronous clients and resource interfaces.
+"""Typed synchronous and asynchronous clients for the DE-00A public contract.
 
-Resource interfaces are provisional until DE-00A freezes the contract. They
-are intentionally thin: canonicalization lives in ``_canonical`` and
-financial/retry semantics live in ``_transport``.
+Resource interfaces are intentionally thin: canonicalization lives in
+``_canonical`` and financial/retry semantics live in ``_transport``.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ else:  # pragma: no cover - exercised on Python 3.10
     from typing_extensions import Self
 
 from ._canonical import canonicalize_chat_request
+from ._errors import NotFoundError
 from ._retry import RetryPolicy
 from ._streaming import AsyncStream, Stream
 from ._transport import (
@@ -29,7 +29,7 @@ from ._transport import (
     SyncTransport,
     TransportConfig,
 )
-from ._types import ChatCompletion, ModelList, RequestState, UsageList
+from ._types import ChatCompletion, Model, ModelList, RequestState, ServiceStatus, UsageList
 
 
 def _resolve_api_key(api_key: str | None) -> str | None:
@@ -54,19 +54,38 @@ def _resolve_retry_policy(retry_policy: RetryPolicy | None, max_retries: int | N
 
 
 class ModelsResource:
-    """Model discovery (provisional)."""
+    """Dynamic model discovery and capability lookup."""
 
     def __init__(self, transport: SyncTransport) -> None:
         self._transport = transport
 
     def list(self, *, timeout: float | httpx.Timeout | None = None) -> ModelList:
-        """List models visible to the authenticated key."""
+        """List models visible to the authenticated key (possibly empty)."""
 
         return self._transport.models(timeout=timeout)
 
+    def retrieve(
+        self, model_id: str, *, timeout: float | httpx.Timeout | None = None
+    ) -> Model:
+        """Return one discoverable model by id.
+
+        The public API has no single-model endpoint; this filters the
+        authoritative ``GET /v1/models`` list client-side.
+        """
+
+        models = self.list(timeout=timeout)
+        for model in models.data:
+            if model.id == model_id:
+                return model
+        raise NotFoundError(
+            f"Model {model_id!r} is not publicly discoverable for this key.",
+            code="model_not_found",
+            status_code=404,
+        )
+
 
 class AsyncModelsResource:
-    """Async model discovery (provisional)."""
+    """Async dynamic model discovery and capability lookup."""
 
     def __init__(self, transport: AsyncTransport) -> None:
         self._transport = transport
@@ -74,9 +93,22 @@ class AsyncModelsResource:
     async def list(self, *, timeout: float | httpx.Timeout | None = None) -> ModelList:
         return await self._transport.models(timeout=timeout)
 
+    async def retrieve(
+        self, model_id: str, *, timeout: float | httpx.Timeout | None = None
+    ) -> Model:
+        models = await self.list(timeout=timeout)
+        for model in models.data:
+            if model.id == model_id:
+                return model
+        raise NotFoundError(
+            f"Model {model_id!r} is not publicly discoverable for this key.",
+            code="model_not_found",
+            status_code=404,
+        )
+
 
 class CompletionsResource:
-    """Chat completions (provisional OpenAI-compatible subset)."""
+    """Chat completions (DE-00A OpenAI-compatible subset)."""
 
     def __init__(self, transport: SyncTransport) -> None:
         self._transport = transport
@@ -86,7 +118,7 @@ class CompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -95,6 +127,7 @@ class CompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: Literal[False] = False,
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
@@ -105,7 +138,7 @@ class CompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -114,6 +147,7 @@ class CompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: Literal[True],
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
@@ -123,7 +157,7 @@ class CompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -132,6 +166,7 @@ class CompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: bool = False,
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
@@ -144,6 +179,7 @@ class CompletionsResource:
         same ``idempotency_key`` and identical parameters.
         """
 
+        stream_enabled = stream is True
         canonical = canonicalize_chat_request(
             model=model,
             messages=messages,
@@ -153,10 +189,11 @@ class CompletionsResource:
             top_p=top_p,
             stop=stop,
             reasoning_effort=reasoning_effort,
-            stream=stream,
+            stream=stream_enabled,
             stream_options=stream_options,
+            extra_body=extra_body,
         )
-        if stream:
+        if stream_enabled:
             return self._transport.chat_stream(
                 canonical,
                 idempotency_key,
@@ -172,7 +209,7 @@ class CompletionsResource:
 
 
 class AsyncCompletionsResource:
-    """Async chat completions (provisional OpenAI-compatible subset)."""
+    """Async chat completions (DE-00A OpenAI-compatible subset)."""
 
     def __init__(self, transport: AsyncTransport) -> None:
         self._transport = transport
@@ -182,7 +219,7 @@ class AsyncCompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -191,6 +228,7 @@ class AsyncCompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: Literal[False] = False,
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
@@ -201,7 +239,7 @@ class AsyncCompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -210,6 +248,7 @@ class AsyncCompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: Literal[True],
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
@@ -219,7 +258,7 @@ class AsyncCompletionsResource:
         self,
         *,
         messages: Sequence[Mapping[str, Any]],
-        model: str = "zuv-0.5",
+        model: str,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -228,10 +267,12 @@ class AsyncCompletionsResource:
         reasoning_effort: Literal["low", "xhigh"] | None = None,
         stream: bool = False,
         stream_options: dict[str, bool] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
     ) -> ChatCompletion | AsyncStream:
+        stream_enabled = stream is True
         canonical = canonicalize_chat_request(
             model=model,
             messages=messages,
@@ -241,10 +282,11 @@ class AsyncCompletionsResource:
             top_p=top_p,
             stop=stop,
             reasoning_effort=reasoning_effort,
-            stream=stream,
+            stream=stream_enabled,
             stream_options=stream_options,
+            extra_body=extra_body,
         )
-        if stream:
+        if stream_enabled:
             return await self._transport.chat_stream(
                 canonical,
                 idempotency_key,
@@ -270,7 +312,7 @@ class AsyncChatResource:
 
 
 class RequestsResource:
-    """Server-authoritative request lookup (provisional)."""
+    """Server-authoritative request lookup."""
 
     def __init__(self, transport: SyncTransport) -> None:
         self._transport = transport
@@ -290,7 +332,7 @@ class AsyncRequestsResource:
 
 
 class UsageResource:
-    """Server-authoritative usage and charge history (provisional)."""
+    """Server-authoritative usage and charge history."""
 
     def __init__(self, transport: SyncTransport) -> None:
         self._transport = transport
@@ -323,6 +365,26 @@ class AsyncUsageResource:
         return await self._transport.usage(
             from_date=from_date, to_date=to_date, key=key, timeout=timeout
         )
+
+
+class StatusResource:
+    """Metered API-key/service diagnostic probe."""
+
+    def __init__(self, transport: SyncTransport) -> None:
+        self._transport = transport
+
+    def retrieve(self, *, timeout: float | httpx.Timeout | None = None) -> ServiceStatus:
+        return self._transport.status(timeout=timeout)
+
+
+class AsyncStatusResource:
+    def __init__(self, transport: AsyncTransport) -> None:
+        self._transport = transport
+
+    async def retrieve(
+        self, *, timeout: float | httpx.Timeout | None = None
+    ) -> ServiceStatus:
+        return await self._transport.status(timeout=timeout)
 
 
 class Ninetwos:
@@ -364,6 +426,7 @@ class Ninetwos:
         self.chat = ChatResource(self._transport)
         self.requests = RequestsResource(self._transport)
         self.usage = UsageResource(self._transport)
+        self.status = StatusResource(self._transport)
 
     def close(self) -> None:
         self._transport.close()
@@ -409,6 +472,7 @@ class AsyncNinetwos:
         self.chat = AsyncChatResource(self._transport)
         self.requests = AsyncRequestsResource(self._transport)
         self.usage = AsyncUsageResource(self._transport)
+        self.status = AsyncStatusResource(self._transport)
 
     async def aclose(self) -> None:
         await self._transport.aclose()
