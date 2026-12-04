@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Verify dependency versions and licenses
+        run: python scripts/check_dependencies.py
+
+  package:
+    name: build and clean-install checks
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build twine
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Check distribution metadata
+        run: python -m twine check dist/*
+      - name: Check wheel contents
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheel = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          assert any(name.endswith("ninetwos/py.typed") for name in names), "missing py.typed"
+          assert not any(name.startswith("tests/") for name in names), "tests leaked into wheel"
+          print("wheel contents OK")
+          PY
+      - name: Clean install wheel in isolated environment
+        run: |
+          python -m venv /tmp/ninetwos-wheel
+          /tmp/ninetwos-wheel/bin/python -m pip install dist/*.whl
+          /tmp/ninetwos-wheel/bin/python - <<'PY'
+          import ninetwos
+          assert ninetwos.__version__ == "0.1.0rc1"
+          assert ninetwos.PRE_RELEASE is True
+          client = ninetwos.Ninetwos(api_key="ntw_test", base_url="https://example.invalid")
+          assert client.models is not None
+          client.close()
+          print("wheel install OK", ninetwos.__version__)
+          PY
+      - name: Clean install sdist in isolated environment
+        run: |
+          python -m venv /tmp/ninetwos-sdist
+          /tmp/ninetwos-sdist/bin/python -m pip install dist/*.tar.gz
+          /tmp/ninetwos-sdist/bin/python - <<'PY'
+          import ninetwos
+          assert ninetwos.__version__ == "0.1.0rc1"
+          assert ninetwos.PRE_RELEASE is True
+          print("sdist install OK", ninetwos.__version__)
+          PY
+      - name: No publish step
+        run: echo "This workflow intentionally does not publish to PyPI."
+
+  openai-compat:
+    name: optional OpenAI-client offline compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install with optional OpenAI client
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev,openai-compat]'
+      - name: Run offline compatibility tests
+        run: python -m pytest tests/test_openai_compat.py -q
