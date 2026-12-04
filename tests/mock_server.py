@@ -25,6 +25,7 @@ class Record:
     key: str
     payload: bytes
     request_id: str
+    credential: str = ""
     state: str = "in_progress"
     response: dict[str, Any] | None = None
     replays_before_complete: int = 0
@@ -82,6 +83,9 @@ class MockServer:
         self.chat_posts = 0
         self.replays = 0
         self.replay_content_types: list[str] = []
+        self.new_financial_rows = 0
+        self.new_metering_rows = 0
+        self.serving_outage = False
         self.attempts = 0
         self.idempotency_keys_seen: list[str] = []
         self.payloads_seen: list[bytes] = []
@@ -220,6 +224,16 @@ class MockServer:
                 status, payload, headers = self.http_error_sequence.pop(0)
                 return httpx.Response(status, json=payload, headers=headers)
         if request.url.path == "/v1/models":
+            if self.serving_outage:
+                return httpx.Response(
+                    503,
+                    json={
+                        "error": {
+                            "code": "model_unavailable",
+                            "message": "Model is unavailable.",
+                        }
+                    },
+                )
             return httpx.Response(200, json=self.models_payload)
         if request.url.path == "/api/v1/status":
             return httpx.Response(
@@ -263,7 +277,7 @@ class MockServer:
     def _chat_begin(self, request: httpx.Request) -> _NewChat | _PreDispatchError | httpx.Response:
         body = request.content
         key = request.headers.get("idempotency-key", "")
-        request.headers.get("x-client-operation-id", "")
+        credential = request.headers.get("authorization", "")
         with self.lock:
             self.chat_posts += 1
             if self.http_error_sequence:
@@ -271,6 +285,16 @@ class MockServer:
                 return _PreDispatchError(status=status, payload=payload, headers=headers)
             record = self.records.get(key)
             if record is not None:
+                if record.credential != credential:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": {
+                                "code": "idempotency_conflict",
+                                "message": "This Idempotency-Key was already used with a different credential.",
+                            }
+                        },
+                    )
                 if record.payload != body:
                     return httpx.Response(
                         409,
@@ -282,14 +306,28 @@ class MockServer:
                         },
                     )
                 return self._replay_locked(record)
+            if self.serving_outage:
+                return _PreDispatchError(
+                    status=503,
+                    payload={
+                        "error": {
+                            "code": "model_unavailable",
+                            "message": "Model is unavailable.",
+                        }
+                    },
+                    headers={},
+                )
             record = Record(
                 key=key,
                 payload=body,
                 request_id=str(uuid.uuid4()),
+                credential=credential,
                 replays_before_complete=self.replays_before_complete,
             )
             self.records[key] = record
             self.executions += 1
+            self.new_financial_rows += 1
+            self.new_metering_rows += 1
             drop = self.drop_after_dispatch > 0
             if drop:
                 self.drop_after_dispatch -= 1

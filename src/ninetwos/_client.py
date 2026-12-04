@@ -179,7 +179,6 @@ class CompletionsResource:
         same ``idempotency_key`` and identical parameters.
         """
 
-        stream_enabled = stream is True
         canonical = canonicalize_chat_request(
             model=model,
             messages=messages,
@@ -189,11 +188,11 @@ class CompletionsResource:
             top_p=top_p,
             stop=stop,
             reasoning_effort=reasoning_effort,
-            stream=stream_enabled,
+            stream=stream,
             stream_options=stream_options,
             extra_body=extra_body,
         )
-        if stream_enabled:
+        if canonical.payload["stream"]:
             return self._transport.chat_stream(
                 canonical,
                 idempotency_key,
@@ -272,7 +271,6 @@ class AsyncCompletionsResource:
         timeout: float | httpx.Timeout | None = None,
         max_retries: int | None = None,
     ) -> ChatCompletion | AsyncStream:
-        stream_enabled = stream is True
         canonical = canonicalize_chat_request(
             model=model,
             messages=messages,
@@ -282,11 +280,11 @@ class AsyncCompletionsResource:
             top_p=top_p,
             stop=stop,
             reasoning_effort=reasoning_effort,
-            stream=stream_enabled,
+            stream=stream,
             stream_options=stream_options,
             extra_body=extra_body,
         )
-        if stream_enabled:
+        if canonical.payload["stream"]:
             return await self._transport.chat_stream(
                 canonical,
                 idempotency_key,

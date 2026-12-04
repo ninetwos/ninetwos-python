@@ -91,7 +91,11 @@ def _normalize_messages(messages: Any) -> list[dict[str, str]]:
         )
     normalized: list[dict[str, str]] = []
     for index, item in enumerate(messages):
-        message = _require_mapping(item, f"messages[{index}]")
+        if not isinstance(item, Mapping):
+            raise RequestValidationError(
+                f"messages[{index}] must be an object.", code="invalid_messages"
+            )
+        message = item
         role = message.get("role")
         content = message.get("content")
         if role not in ("system", "user", "assistant"):
@@ -165,6 +169,10 @@ def canonicalize_chat_request(
             "max_completion_tokens must be a positive integer.",
             code="invalid_max_completion_tokens",
         )
+    if not isinstance(stream, bool):
+        raise RequestValidationError(
+            "stream must be a boolean when present.", code="invalid_stream"
+        )
     if extra_body is not None and not isinstance(extra_body, Mapping):
         raise RequestValidationError("extra_body must be an object.", code="invalid_request")
 
@@ -172,7 +180,7 @@ def canonicalize_chat_request(
         "model": model,
         "messages": _normalize_messages(messages),
         "max_completion_tokens": resolved_max_tokens,
-        "stream": stream is True,
+        "stream": stream,
     }
 
     if temperature is not None:

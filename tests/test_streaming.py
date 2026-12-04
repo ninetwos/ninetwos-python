@@ -8,7 +8,9 @@ from mock_server import MockServer, SyncFaultStream
 from ninetwos import (
     AsyncStream,
     ChatCompletionChunk,
+    RequestValidationError,
     ResponseMeta,
+    ServiceUnavailableError,
     Stream,
     StreamInterruptedError,
     StreamProtocolError,
@@ -330,3 +332,81 @@ async def test_async_completed_stream_replay_uses_json_completion(server: MockSe
         assert "text/event-stream" not in server.replay_content_types[-1]
     finally:
         await client.aclose()
+
+
+def test_completed_stream_replay_during_serving_outage_creates_no_new_rows(
+    client, server: MockServer
+):
+    first = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=MESSAGES,
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="outage-replay-key",
+    )
+    list(first)
+    assert server.new_financial_rows == 1
+    assert server.new_metering_rows == 1
+
+    server.serving_outage = True
+    with pytest.raises(ServiceUnavailableError):
+        client.models.list()
+
+    replay = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=MESSAGES,
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="outage-replay-key",
+    )
+    assert replay.replay is True
+    assert replay.replayed_completion is not None
+    assert replay.replayed_completion.id == first.request_id
+    chunks = list(replay)
+    assert len(chunks) == 1
+    assert chunks[0].output_text == "Hello"
+    assert replay.usage is not None
+    assert replay.usage.total_tokens == 5
+
+    # Durable replay creates no new execution, financial or metering rows.
+    assert server.executions == 1
+    assert server.replays == 1
+    assert server.new_financial_rows == 1
+    assert server.new_metering_rows == 1
+    assert server.replay_content_types[-1].startswith("application/json")
+
+    # New work remains subject to the outage.
+    with pytest.raises(ServiceUnavailableError):
+        client.chat.completions.create(
+            model="zuv-0.5",
+            messages=MESSAGES,
+            max_completion_tokens=16,
+            idempotency_key="new-work-during-outage",
+        )
+    assert server.new_financial_rows == 1
+    assert server.new_metering_rows == 1
+
+
+def test_invalid_stream_is_rejected_before_replay(client, server: MockServer):
+    first = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=MESSAGES,
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="strict-replay-key",
+    )
+    list(first)
+    assert server.chat_posts == 1
+
+    with pytest.raises(RequestValidationError) as caught:
+        client.chat.completions.create(
+            model="zuv-0.5",
+            messages=MESSAGES,
+            max_completion_tokens=16,
+            stream="true",
+            idempotency_key="strict-replay-key",
+        )
+    assert caught.value.code == "invalid_stream"
+    # Structural validation happens before any replay/HTTP call.
+    assert server.chat_posts == 1
+    assert server.replays == 0

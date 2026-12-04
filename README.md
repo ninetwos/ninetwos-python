@@ -3,8 +3,8 @@
 Pre-release Python 3.10+ SDK for the NINETWO inference API. **This package is
 not published to PyPI.** It implements the DE-00A public contract from
 `ninetwos/ninetwos-platform` branch `de-00a/public-api-contract` at
-`a217bca27ff9e390c8ea3bb7d5e6676ece681e8a` (`docs/api/openapi.yaml` and
-`docs/api/fixtures/*.json`).
+`4103ec16519fedafaad0cc4b12b09277c2a4e5a9` (PR #18;
+`docs/api/openapi.yaml` and `docs/api/fixtures/*.json`).
 
 - Package name: `ninetwos`
 - Version: `0.1.0rc1` (pre-release only)
@@ -112,7 +112,8 @@ Supported request fields are `model`, `messages` (system/user/assistant text),
 ignored for validation and idempotency; `extra_body={...}` is available for
 forward-compatible callers and is not sent or hashed. `stream_options` is
 strict: only a boolean `include_usage` is accepted, `{}` is valid, and unknown
-properties are rejected.
+properties are rejected. `stream` must be a boolean; non-boolean values are
+rejected with `invalid_stream` and are never coerced.
 
 `max_completion_tokens` wins whenever it is present and non-null. The
 `max_tokens` alias is used only when the canonical field is absent or null;
@@ -146,7 +147,9 @@ raises `IdempotencyConflictError` and never retries it. The SDK also detects
 this locally when it has seen the key before.
 
 A new logical operation must use a new key. Do not use a fresh key to retry an
-operation whose outcome is unknown.
+operation whose outcome is unknown. Key reuse with a different credential in
+the same project is also a `409 idempotency_conflict`; there is no
+cross-credential replay, dispatch, or charge.
 
 ## Retry and recovery policy
 
@@ -192,6 +195,18 @@ authoritative, the SDK stops with `OutcomeUnknownError` rather than looping.
 post-admission error that carries it (in-progress/processing 409s,
 post-reservation concurrency 429s, post-dispatch 503s). It is exposed on the
 error and on `ResponseMeta.request_id`.
+
+### Durable replay during outages
+
+Replay identity is resolved before endpoint resolution, health checks,
+tokenization, rate limiting, or new charging. A completed request can therefore
+be replayed during a model/serving outage when durable replay evidence exists,
+and replay creates no new financial or metering rows. New rows persist a
+canonical payload digest; historical settled rows may be verified from
+immutable metering evidence, and rows without durable evidence fall back to the
+live path rather than guessing. A completed request that was originally
+streaming is replayed as a normal JSON `chat.completion`, never as an invented
+SSE replay.
 
 ## Streaming and cancellation semantics
 
@@ -266,7 +281,7 @@ full parity:
 - `reasoning_effort` is limited to `low`/`xhigh`; `reasoning_content` is an
   unstable passthrough, not a stable SDK field.
 - Unknown top-level request fields are ignored; `stream_options` rejects
-  unknown properties.
+  unknown properties; non-boolean `stream` values are rejected, not coerced.
 - Errors, idempotency, request lookup, and usage are NINETWO-specific.
 
 Run the optional compatibility tests with:

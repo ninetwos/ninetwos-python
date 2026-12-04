@@ -57,6 +57,9 @@ def test_stream_flag_is_part_of_identity():
         {"messages": []},
         {"messages": [{"role": "tool", "content": "x"}]},
         {"messages": [{"role": "user", "content": 3}]},
+        {"messages": [None]},
+        {"messages": [["user", "not-an-object"]]},
+        {"messages": [{"role": "user", "content": "ok"}, None]},
         {"max_completion_tokens": 0},
         {"max_completion_tokens": True},
         {"temperature": 3},
@@ -111,10 +114,13 @@ def test_stream_options_is_strict():
     assert make(stream_options={}).payload["stream_options"] == {}
 
 
-def test_only_literal_true_enables_streaming():
+def test_stream_must_be_boolean():
     assert make(stream=True).payload["stream"] is True
-    assert make(stream=1).payload["stream"] is False
-    assert make(stream="true").payload["stream"] is False
+    assert make(stream=False).payload["stream"] is False
+    for invalid in (1, 0, "true", "false", None, [], {}):
+        with pytest.raises(RequestValidationError) as caught:
+            make(stream=invalid)
+        assert caught.value.code == "invalid_stream"
 
 
 @pytest.mark.parametrize(
@@ -129,3 +135,9 @@ def test_idempotency_key_rejects_whitespace_controls_and_non_ascii(key):
 
 def test_idempotency_key_accepts_printable_non_whitespace_ascii():
     assert validate_idempotency_key("!~abc-123_XYZ") == "!~abc-123_XYZ"
+
+
+def test_non_object_extra_body_is_invalid_request():
+    with pytest.raises(RequestValidationError) as caught:
+        make(extra_body=["not", "an", "object"])
+    assert caught.value.code == "invalid_request"

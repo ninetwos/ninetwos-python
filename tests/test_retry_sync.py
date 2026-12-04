@@ -440,3 +440,33 @@ def test_terminal_outcome_during_recovery_is_not_replayed(client, server: MockSe
     assert caught.value.code == "terminal_outcome"
     assert server.executions == 1
     assert server.chat_posts == 2  # original + one replay that reported terminal
+
+
+@pytest.mark.parametrize("code", ["invalid_request", "invalid_stream"])
+def test_structural_validation_errors_are_coded_bad_requests(
+    client, server: MockServer, code: str
+):
+    server.http_error_sequence.append(
+        (400, {"error": {"code": code, "message": "Invalid request structure."}}, {})
+    )
+    with pytest.raises(BadRequestError) as caught:
+        create(client, idempotency_key=f"{code}-key")
+
+    assert caught.value.code == code
+    assert caught.value.status_code == 400
+    assert server.chat_posts == 1
+
+
+def test_same_key_different_credential_conflicts_without_replay(server: MockServer):
+    first_client = make_sync_client(server, api_key="ntw_credential_a")
+    second_client = make_sync_client(server, api_key="ntw_credential_b")
+    create(first_client, idempotency_key="credential-bound-key")
+
+    with pytest.raises(IdempotencyConflictError) as caught:
+        create(second_client, idempotency_key="credential-bound-key")
+
+    assert caught.value.code == "idempotency_conflict"
+    assert server.executions == 1
+    assert server.replays == 0
+    assert server.new_financial_rows == 1
+    assert server.new_metering_rows == 1
