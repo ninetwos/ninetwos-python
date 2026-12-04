@@ -6,6 +6,7 @@ from conftest import make_async_client
 from mock_server import MockServer, SyncFaultStream
 
 from ninetwos import (
+    AsyncStream,
     ChatCompletionChunk,
     ResponseMeta,
     Stream,
@@ -135,6 +136,7 @@ def test_completed_stream_replay_returns_stored_completion_without_reexecution(
         idempotency_key="stream-replay-key",
     )
     list(first)
+    assert first.request_id is not None
 
     second = client.chat.completions.create(
         model="zuv-0.5",
@@ -144,15 +146,94 @@ def test_completed_stream_replay_returns_stored_completion_without_reexecution(
         idempotency_key="stream-replay-key",
     )
     assert isinstance(second, Stream)
+    # The gateway replays a settled streaming request as a normal JSON
+    # chat.completion, not as SSE. The SDK exposes it through the stream API.
     assert second.replay is True
     assert second.replayed_completion is not None
+    assert second.replayed_completion.object == "chat.completion"
+    assert second.replayed_completion.id == first.request_id
+    assert second.operation.request_id == first.request_id
+    assert second.operation.idempotency_key == "stream-replay-key"
+    assert second.operation.operation_id == first.operation.operation_id
+    assert second.operation.replayed is True
+
     chunks = list(second)
     assert len(chunks) == 1
+    assert chunks[0].object == "chat.completion.chunk"
     assert chunks[0].output_text == "Hello"
+    assert second.chunk_count == 1
+    assert second.finished is True
+    assert second.saw_terminal_marker is True
     assert second.usage is not None
+    assert second.usage.prompt_tokens == 3
+    assert second.usage.completion_tokens == 2
     assert second.usage.total_tokens == 5
+    assert second.replayed_completion.usage is not None
+    assert second.replayed_completion.usage.total_tokens == 5
+
+    # Exactly one execution; the replay was served from stored JSON.
     assert server.executions == 1
     assert server.chat_posts == 2
+    assert server.replays == 1
+    assert server.replay_content_types[-1].startswith("application/json")
+    assert "text/event-stream" not in server.replay_content_types[-1]
+
+
+def test_interrupted_stream_replay_returns_stored_json_completion(
+    client, server: MockServer
+):
+    server.stream_fault_after = 1
+    first = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=MESSAGES,
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="stream-recovery-key",
+    )
+    with pytest.raises(StreamInterruptedError):
+        list(first)
+    assert server.executions == 1
+    assert server.chat_posts == 1
+
+    # Simulate authoritative server-side reconciliation/settlement after the
+    # interrupted stream. The client must not blindly restart; a same-key
+    # retry retrieves the stored completion.
+    record = next(
+        record for record in server.records.values() if record.key == "stream-recovery-key"
+    )
+    record.state = "completed"
+
+    replay = client.chat.completions.create(
+        model="zuv-0.5",
+        messages=MESSAGES,
+        max_completion_tokens=16,
+        stream=True,
+        idempotency_key="stream-recovery-key",
+    )
+    assert isinstance(replay, Stream)
+    assert replay.replay is True
+    assert replay.replayed_completion is not None
+    assert replay.replayed_completion.object == "chat.completion"
+    assert replay.replayed_completion.id == record.request_id
+    assert replay.operation.request_id == record.request_id
+    assert replay.operation.idempotency_key == "stream-recovery-key"
+    assert replay.operation.operation_id == first.operation.operation_id
+    assert replay.operation.replayed is True
+
+    chunks = list(replay)
+    assert len(chunks) == 1
+    assert chunks[0].output_text == "Hello"
+    assert replay.usage is not None
+    assert replay.usage.total_tokens == 5
+    assert replay.finished is True
+    assert replay.saw_terminal_marker is True
+
+    # No second execution and no SSE requirement for the replay.
+    assert server.executions == 1
+    assert server.chat_posts == 2
+    assert server.replays == 1
+    assert server.replay_content_types[-1].startswith("application/json")
+    assert "text/event-stream" not in server.replay_content_types[-1]
 
 
 def test_malformed_sse_json_is_protocol_error():
@@ -203,5 +284,49 @@ async def test_async_stream_and_interrupted_stream(server: MockServer):
             await iterator.__anext__()
         assert server.executions == 2
         assert server.chat_posts == 2
+    finally:
+        await client.aclose()
+
+async def test_async_completed_stream_replay_uses_json_completion(server: MockServer):
+    client = make_async_client(server)
+    try:
+        first = await client.chat.completions.create(
+            model="zuv-0.5",
+            messages=MESSAGES,
+            max_completion_tokens=16,
+            stream=True,
+            idempotency_key="async-stream-replay-key",
+        )
+        _ = [chunk async for chunk in first]
+        assert first.request_id is not None
+
+        second = await client.chat.completions.create(
+            model="zuv-0.5",
+            messages=MESSAGES,
+            max_completion_tokens=16,
+            stream=True,
+            idempotency_key="async-stream-replay-key",
+        )
+        assert isinstance(second, AsyncStream)
+        assert second.replay is True
+        assert second.replayed_completion is not None
+        assert second.replayed_completion.id == first.request_id
+        assert second.operation.request_id == first.request_id
+        assert second.operation.operation_id == first.operation.operation_id
+        assert second.operation.replayed is True
+
+        chunks = [chunk async for chunk in second]
+        assert len(chunks) == 1
+        assert chunks[0].output_text == "Hello"
+        assert second.usage is not None
+        assert second.usage.total_tokens == 5
+        assert second.finished is True
+        assert second.saw_terminal_marker is True
+
+        assert server.executions == 1
+        assert server.chat_posts == 2
+        assert server.replays == 1
+        assert server.replay_content_types[-1].startswith("application/json")
+        assert "text/event-stream" not in server.replay_content_types[-1]
     finally:
         await client.aclose()

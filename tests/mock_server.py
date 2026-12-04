@@ -81,6 +81,7 @@ class MockServer:
         self.executions = 0
         self.chat_posts = 0
         self.replays = 0
+        self.replay_content_types: list[str] = []
         self.attempts = 0
         self.idempotency_keys_seen: list[str] = []
         self.payloads_seen: list[bytes] = []
@@ -316,9 +317,11 @@ class MockServer:
                 headers={"X-Request-Id": record.request_id},
             )
         if record.state == "completed" and record.response is not None:
-            return httpx.Response(
+            response = httpx.Response(
                 200, json=record.response, headers={"X-Request-Id": record.request_id}
             )
+            self.replay_content_types.append(response.headers.get("content-type", ""))
+            return response
         if record.state == "in_progress" and record.replays_before_complete > 0:
             record.replays_before_complete -= 1
             if record.replays_before_complete == 0:
