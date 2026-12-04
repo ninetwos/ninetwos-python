@@ -34,7 +34,7 @@ ALLOWED_LICENSE_TOKENS = {
 
 EXPECTED_DIRECT = {"httpx"}
 if sys.version_info < (3, 11):
-    EXPECTED_DIRECT.add("typing_extensions")
+    EXPECTED_DIRECT.add("typing-extensions")
 
 try:
     from packaging.markers import Marker
