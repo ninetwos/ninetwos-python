@@ -38,7 +38,10 @@ openai-compat = [
 ]
 
 [project.urls]
+Homepage = "https://docs.ninetwos.com"
+Documentation = "https://docs.ninetwos.com"
 Repository = "https://github.com/ninetwos/ninetwos-python"
+Issues = "https://github.com/ninetwos/ninetwos-python/issues"
 
 [tool.setuptools.dynamic]
 version = { attr = "ninetwos._version.__version__" }
