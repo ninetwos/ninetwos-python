@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://docs.ninetwos.com
+    about: Read installation, API, CLI, MCP, and CI guides.
+  - name: Security vulnerability
+    url: https://github.com/ninetwos/.github/security/policy
+    about: Report vulnerabilities privately through the affected repository's Security tab.

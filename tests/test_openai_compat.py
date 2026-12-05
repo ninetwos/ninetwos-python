@@ -1,7 +1,7 @@
 """Offline interoperability checks against the OpenAI Python client.
 
 These tests exercise the *wire shape* of the provisional API only. They do
-not make the NINETWO SDK a drop-in replacement for the OpenAI SDK, and they do
+not make the NineTwo's SDK a drop-in replacement for the OpenAI SDK, and they do
 not establish full OpenAI parity (tools, responses API, structured outputs,
 logprobs, etc. are out of scope).
 """

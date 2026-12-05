@@ -1,7 +1,7 @@
-"""Single source of truth for the pre-release package version."""
+"""Single source of truth for the package version."""
 
 __version__ = "0.1.0rc1"
 
-# This package is intentionally pre-release. DE-00A has not frozen the public
+# Release candidate for the qualified public API.
 # contract; do not publish a stable version from this tree.
 PRE_RELEASE = True

@@ -1,4 +1,4 @@
-"""NINETWO Python SDK (pre-release, DE-00A qualified contract).
+"""NineTwo's Python SDK.
 
 Quick start::
 

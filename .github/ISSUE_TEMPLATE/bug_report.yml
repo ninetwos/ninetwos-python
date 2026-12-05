@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible problem in a NineTwo's developer product.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: product
+    attributes:
+      label: Product and version
+      description: For example, ninetwos-cli 0.1.0, Python 0.1.0rc1, or Action v0.1.0.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the smallest steps or code sample that reproduces the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include relevant logs with credentials and customer data removed.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, runtime version, and relevant client or CI environment.
+    validations:
+      required: false

@@ -27,7 +27,7 @@ MAX_MESSAGES = 100
 MAX_CONTENT_LENGTH = 32_768
 MAX_STOP_SEQUENCES = 4
 MAX_IDEMPOTENCY_KEY_LENGTH = 200
-# DE-00A: 1–200 printable, non-whitespace ASCII characters; no controls.
+# Idempotency keys: 1–200 printable, non-whitespace ASCII characters; no controls.
 _IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[\x21-\x7e]{1,200}$")
 
 
