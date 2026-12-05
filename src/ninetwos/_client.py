@@ -208,7 +208,7 @@ class CompletionsResource:
 
 
 class AsyncCompletionsResource:
-    """Async chat completions (DE-00A OpenAI-compatible subset)."""
+    """Async chat completions (OpenAI-compatible subset)."""
 
     def __init__(self, transport: AsyncTransport) -> None:
         self._transport = transport
