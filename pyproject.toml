@@ -34,7 +34,7 @@ dev = [
   "twine>=4.0",
 ]
 openai-compat = [
-  "openai>=1.0",
+  "openai>=3.62.2",
 ]
 
 [project.urls]
