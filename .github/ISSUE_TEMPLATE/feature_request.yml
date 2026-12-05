@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an improvement to a NineTwo's developer product.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: product
+    attributes:
+      label: Product
+      description: SDK, CLI, MCP server, GitHub Action, or documentation.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to accomplish?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or API you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false

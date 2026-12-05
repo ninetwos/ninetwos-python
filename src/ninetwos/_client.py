@@ -1,4 +1,4 @@
-"""Typed synchronous and asynchronous clients for the DE-00A public contract.
+"""Typed synchronous and asynchronous clients for the NineTwo's public API.
 
 Resource interfaces are intentionally thin: canonicalization lives in
 ``_canonical`` and financial/retry semantics live in ``_transport``.
@@ -108,7 +108,7 @@ class AsyncModelsResource:
 
 
 class CompletionsResource:
-    """Chat completions (DE-00A OpenAI-compatible subset)."""
+    """Chat completions (OpenAI-compatible subset)."""
 
     def __init__(self, transport: SyncTransport) -> None:
         self._transport = transport
@@ -386,7 +386,7 @@ class AsyncStatusResource:
 
 
 class Ninetwos:
-    """Synchronous NINETWO client.
+    """Synchronous NineTwo's client.
 
     ``api_key`` defaults to ``NINETWOS_API_KEY``. ``base_url`` defaults to
     ``NINETWOS_BASE_URL``, then ``NINETWOS_URL``, then the canonical public
@@ -437,7 +437,7 @@ class Ninetwos:
 
 
 class AsyncNinetwos:
-    """Asynchronous NINETWO client (same contract as :class:`Ninetwos`)."""
+    """Asynchronous NineTwo's client (same contract as :class:`Ninetwos`)."""
 
     def __init__(
         self,

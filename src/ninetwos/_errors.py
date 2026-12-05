@@ -1,4 +1,4 @@
-"""Normalized exceptions for the NINETWO SDK.
+"""Normalized exceptions for the NineTwo's SDK.
 
 All server error shapes are reduced to one hierarchy. Callers can catch
 ``APIStatusError`` for HTTP failures, ``APIConnectionError`` for transport

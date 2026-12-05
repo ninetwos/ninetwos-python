@@ -24,7 +24,7 @@ from enum import Enum
 
 import httpx
 
-# DE-00A retry classes that permit retrying the same key/payload. These are
+# Retry classes that permit retrying the same key/payload. These are
 # pre-dispatch refusals or conditions where the gateway explicitly retains
 # the reservation for a same-key retry. A same-key retry is always safe:
 # the gateway either resumes, replays, or reports the current state.

@@ -1,4 +1,4 @@
-"""Typed request/response models for the DE-00A qualified NINETWO API.
+"""Typed request/response models for the NineTwo's public API.
 
 Models preserve unknown server fields in ``raw`` so additive contract changes
 do not discard data. They are deliberately independent of the transport

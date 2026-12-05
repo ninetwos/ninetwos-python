@@ -1,4 +1,4 @@
-"""Stateful offline test double for the provisional NINETWO API.
+"""Stateful offline test double for the provisional NineTwo's API.
 
 Models the gateway's financially relevant behavior: idempotency keys bind to
 exact request bytes, completed replays return the stored response, in-progress
@@ -118,7 +118,7 @@ class MockServer:
                 {
                     "id": "zuv-0.5",
                     "object": "model",
-                    "owned_by": "NINETWO’s",
+                    "owned_by": "NineTwo's",
                     "pricing": {
                         "currency": "USD",
                         "input_per_million_tokens": "$1.25",
