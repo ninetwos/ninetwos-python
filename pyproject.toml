@@ -22,7 +22,7 @@ classifiers = [
 ]
 dynamic = ["version"]
 dependencies = [
-  "httpx>=0.24,<1.0",
+  "httpx>=0.29.0,<1.0",
   "typing_extensions>=4.4; python_version < '3.11'",
 ]
 
