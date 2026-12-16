@@ -188,3 +188,45 @@ def test_invalid_model_identifiers_are_rejected(model):
     with pytest.raises(RequestValidationError) as caught:
         make(model=model)
     assert caught.value.code == "invalid_model"
+
+
+def test_canonical_tool_contract_and_response_format():
+    from ninetwos._canonical import canonicalize_chat_request
+
+    request = canonicalize_chat_request(
+        model="test-model",
+        messages=[
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city":"Paris"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ],
+        max_completion_tokens=512,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        tool_choice={"type": "function", "function": {"name": "weather"}},
+        parallel_tool_calls=False,
+        response_format={"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}},
+    )
+    assert request.payload["tools"][0]["function"]["parameters"]["properties"]["city"]["type"] == "string"
+    assert request.payload["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"city":"Paris"}'
+    assert request.payload["messages"][2]["tool_call_id"] == "call_1"
+    assert request.payload["response_format"]["type"] == "json_schema"
+    assert request.payload["parallel_tool_calls"] is False

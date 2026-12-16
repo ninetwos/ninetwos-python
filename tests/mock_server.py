@@ -121,8 +121,8 @@ class MockServer:
                     "owned_by": "NineTwo's",
                     "pricing": {
                         "currency": "USD",
-                        "input_per_million_tokens": "$1.25",
-                        "output_per_million_tokens": "$2.85",
+                        "input_per_million_tokens": "1.25",
+                        "output_per_million_tokens": "2.85",
                     },
                     "context_profiles": [
                         {
@@ -131,6 +131,7 @@ class MockServer:
                             "context_window": 262144,
                             "max_output_tokens": 16384,
                             "default": True,
+                            "qualification": "qualified",
                         },
                         {
                             "id": "extended",
@@ -138,6 +139,7 @@ class MockServer:
                             "context_window": 1048576,
                             "max_output_tokens": 16384,
                             "default": False,
+                            "qualification": "qualified",
                         },
                     ],
                     "reasoning_efforts": ["low", "medium", "high"],
@@ -190,8 +192,8 @@ class MockServer:
                     "outcome": "completed",
                     "price": {
                         "currency": "USD",
-                        "input_per_million_tokens": "$1.25",
-                        "output_per_million_tokens": "$2.85",
+                        "input_per_million_tokens": "1.25",
+                        "output_per_million_tokens": "2.85",
                     },
                     "evidence": {
                         "digest": "abc123",

@@ -27,7 +27,7 @@ def test_models_list_typed_and_priced(client, server: MockServer):
     assert result.object == "list"
     assert result.data[0].id == "zuv-0.5"
     assert result.data[0].pricing is not None
-    assert result.data[0].pricing.input_per_million_tokens == "$1.25"
+    assert result.data[0].pricing.input_per_million_tokens == "1.25"
 
 
 def test_chat_completion_exposes_one_logical_identity(client, server: MockServer):
@@ -82,7 +82,7 @@ def test_request_lookup_and_usage_lookup(client, server: MockServer):
     assert usage.summary.requests == 1
     assert usage.data[0].usage.total_tokens == 5
     assert usage.data[0].price is not None
-    assert usage.data[0].price.input_per_million_tokens == "$1.25"
+    assert usage.data[0].price.input_per_million_tokens == "1.25"
     assert server.last_query == {
         "from": ["2026-01-01"],
         "to": ["2026-01-02"],
@@ -354,12 +354,12 @@ def test_pricing_is_not_fabricated_when_discovery_omits_it(client, server):
 def test_context_profiles_keep_independent_pricing(client, server):
     server.models_payload["data"][0]["context_profiles"][1]["pricing"] = {
         "currency": "USD",
-        "input_per_million_tokens": "$3.00",
-        "output_per_million_tokens": "$8.00",
+        "input_per_million_tokens": "3.00",
+        "output_per_million_tokens": "8.00",
     }
     model = client.models.retrieve("zuv-0.5")
     assert model.context_profiles[0].pricing is None
     extended = model.context_profiles[1].pricing
     assert extended is not None
-    assert extended.input_per_million_tokens == "$3.00"
-    assert extended.output_per_million_tokens == "$8.00"
+    assert extended.input_per_million_tokens == "3.00"
+    assert extended.output_per_million_tokens == "8.00"

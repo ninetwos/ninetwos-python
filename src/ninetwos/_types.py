@@ -18,7 +18,7 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - exercised on Python 3.10
     from typing_extensions import NotRequired, Required
 
-Role = Literal["system", "user", "assistant"]
+Role = Literal["system", "user", "assistant", "tool"]
 # Model-defined reasoning identifiers are open strings. Discovery advertises
 # the supported values per model; the SDK validates only the wire-safe shape.
 ReasoningEffort = str
@@ -33,11 +33,36 @@ RequestStatus = Literal[
 MeteringOutcome = Literal["completed", "cancelled", "infrastructure_failure"]
 
 
-class ChatMessage(TypedDict):
-    """A message in the supported OpenAI-compatible subset."""
+class ChatContentPart(TypedDict, total=False):
+    type: Required[str]
+    text: str
+    image_url: dict[str, str]
+
+
+class ChatToolCall(TypedDict):
+    id: str
+    type: str
+    function: dict[str, str]
+
+
+class ChatMessage(TypedDict, total=False):
+    """A message in the supported OpenAI-compatible subset, including tools."""
 
     role: Required[Role]
-    content: Required[str]
+    content: Required[str | Sequence[ChatContentPart] | None]
+    tool_calls: list[ChatToolCall]
+    tool_call_id: str
+    name: str
+
+
+class ChatFunctionTool(TypedDict, total=False):
+    type: Required[str]
+    function: Required[dict[str, Any]]
+
+
+class ChatResponseFormat(TypedDict, total=False):
+    type: Required[str]
+    json_schema: dict[str, Any]
 
 
 class StreamOptions(TypedDict, total=False):
@@ -62,6 +87,10 @@ class ChatCompletionRequest(TypedDict, total=False):
     stop: NotRequired[Sequence[str]]
     reasoning_effort: NotRequired[ReasoningEffort]
     context_profile: NotRequired[str]
+    tools: NotRequired[Sequence[ChatFunctionTool]]
+    tool_choice: NotRequired[Any]
+    parallel_tool_calls: NotRequired[bool]
+    response_format: NotRequired[ChatResponseFormat]
     stream: NotRequired[bool]
     stream_options: NotRequired[StreamOptions]
 
@@ -245,7 +274,7 @@ class ModelContextProfile:
     context_window: int
     max_output_tokens: int
     default: bool
-    qualification: str | None = None
+    qualification: str
     pricing: ModelPricing | None = None
 
     @classmethod
@@ -258,13 +287,16 @@ class ModelContextProfile:
         if not isinstance(display_name, str):
             raise ValueError("context profile display_name must be a string.")
         pricing = value.get("pricing")
+        qualification = value.get("qualification")
+        if qualification not in ("unqualified", "qualified", "retired"):
+            raise ValueError("context profile qualification must be unqualified, qualified or retired.")
         return cls(
             id=_str(value.get("id")),
             display_name=display_name,
             context_window=context_window,
             max_output_tokens=max_output_tokens,
             default=_opt_bool(value.get("default")) is True,
-            qualification=_opt_str(value.get("qualification")),
+            qualification=qualification,
             pricing=ModelPricing.from_dict(pricing) if isinstance(pricing, Mapping) else None,
         )
 
@@ -413,14 +445,17 @@ class ChatCompletionMessage:
     role: str
     content: str | None
     reasoning_content: str | None = None
+    tool_calls: tuple[ChatToolCall, ...] = ()
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> ChatCompletionMessage:
+        calls = value.get("tool_calls")
         return cls(
             role=_str(value.get("role"), "assistant"),
             content=_opt_str(value.get("content")),
             reasoning_content=_opt_str(value.get("reasoning_content")),
+            tool_calls=tuple(item for item in _list(calls) if isinstance(item, Mapping)),
             raw=dict(value),
         )
 
@@ -909,18 +944,17 @@ class AgentList:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> AgentList:
+        def entries(name: str) -> list[Mapping[str, Any]]:
+            raw = _list(value.get(name))
+            for index, item in enumerate(raw):
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"{name}[{index}] must be an object.")
+            return raw
+
         return cls(
-            agents=[Agent.from_dict(item) for item in _list(value.get("agents")) if isinstance(item, Mapping)],
-            executions=[
-                AgentExecution.from_dict(item)
-                for item in _list(value.get("executions"))
-                if isinstance(item, Mapping)
-            ],
-            library=[
-                AgentLibraryEntry.from_dict(item)
-                for item in _list(value.get("library"))
-                if isinstance(item, Mapping)
-            ],
+            agents=[Agent.from_dict(item) for item in entries("agents")],
+            executions=[AgentExecution.from_dict(item) for item in entries("executions")],
+            library=[AgentLibraryEntry.from_dict(item) for item in entries("library")],
             raw=dict(value),
         )
 
