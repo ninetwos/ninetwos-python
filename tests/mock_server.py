@@ -184,7 +184,7 @@ class MockServer:
                 {
                     "id": "meter-1",
                     "execution_id": "exec-1",
-                    "model": {"id": "zuv-0.5", "name": "Zuv 0.5"},
+                    "model": {"id": "zuv-0.5", "name": "zuv-0.5"},
                     "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
                     "finish_reason": "stop",
                     "outcome": "completed",
@@ -458,7 +458,7 @@ class MockServer:
             "id": record.request_id,
             "object": "chat.completion",
             "created": record.created,
-            "model": request_json.get("model", "zuv-0.5"),
+            "model": request_json.get("model", ""),
             "choices": [
                 {
                     "index": 0,
@@ -497,7 +497,7 @@ class MockServer:
                 "id": record.request_id,
                 "object": "chat.completion.chunk",
                 "created": record.created,
-                "model": request_json.get("model", "zuv-0.5"),
+                "model": request_json.get("model", ""),
                 "choices": [
                     {"index": 0, "delta": delta, "finish_reason": None}
                 ],
@@ -507,7 +507,7 @@ class MockServer:
             "id": record.request_id,
             "object": "chat.completion.chunk",
             "created": record.created,
-            "model": request_json.get("model", "zuv-0.5"),
+            "model": request_json.get("model", ""),
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         }
         events.append(f"data: {json.dumps(final_chunk)}\n\n".encode())

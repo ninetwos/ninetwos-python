@@ -66,7 +66,11 @@ def test_stream_flag_is_part_of_identity():
         {"top_p": -0.1},
         {"stop": "not-a-list"},
         {"stop": ["a", "b", "c", "d", "e"]},
-        {"reasoning_effort": "minimal"},
+        {"reasoning_effort": ""},
+        {"reasoning_effort": "default"},
+        {"reasoning_effort": "Invalid Effort"},
+        {"reasoning_effort": "1future"},
+        {"reasoning_effort": "a" * 65},
         {"stream_options": {"include_usage": "yes"}},
     ],
 )
@@ -158,7 +162,29 @@ def test_invalid_context_profile_is_rejected(profile):
     assert caught.value.code == "invalid_context_profile"
 
 
-def test_default_reasoning_literal_is_not_a_wire_value():
+@pytest.mark.parametrize(
+    "effort",
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max", "future_mode"],
+)
+def test_model_defined_reasoning_identifiers_pass_unchanged(effort):
+    request = make(model="zuv-100", reasoning_effort=effort)
+    assert request.payload["model"] == "zuv-100"
+    assert request.payload["reasoning_effort"] == effort
+
+
+def test_omitted_reasoning_stays_omitted():
+    request = make(model="future-model")
+    assert "reasoning_effort" not in request.payload
+
+
+def test_default_reasoning_literal_is_ui_only_and_rejected_on_wire():
     with pytest.raises(RequestValidationError) as caught:
         make(reasoning_effort="default")
     assert caught.value.code == "invalid_reasoning_effort"
+
+
+@pytest.mark.parametrize("model", ["", "Invalid Model", "-future", "a" * 101])
+def test_invalid_model_identifiers_are_rejected(model):
+    with pytest.raises(RequestValidationError) as caught:
+        make(model=model)
+    assert caught.value.code == "invalid_model"

@@ -19,7 +19,9 @@ else:  # pragma: no cover - exercised on Python 3.10
     from typing_extensions import NotRequired, Required
 
 Role = Literal["system", "user", "assistant"]
-ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+# Model-defined reasoning identifiers are open strings. Discovery advertises
+# the supported values per model; the SDK validates only the wire-safe shape.
+ReasoningEffort = str
 RequestStatus = Literal[
     "queued",
     "processing",
@@ -118,10 +120,15 @@ class ModelPricing:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> ModelPricing:
+        currency = value.get("currency")
+        input_price = value.get("input_per_million_tokens")
+        output_price = value.get("output_per_million_tokens")
+        if not all(isinstance(item, str) for item in (currency, input_price, output_price)):
+            raise ValueError("pricing must contain currency and decimal price strings.")
         return cls(
-            currency=_str(value.get("currency"), "USD"),
-            input_per_million_tokens=_str(value.get("input_per_million_tokens")),
-            output_per_million_tokens=_str(value.get("output_per_million_tokens")),
+            currency=currency,
+            input_per_million_tokens=input_price,
+            output_per_million_tokens=output_price,
         )
 
 
@@ -203,15 +210,28 @@ class ModelCapabilities:
     limits: ModelLimits
     features: ModelFeatures
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    reasoning_efforts: tuple[str, ...] = ()
+    default_reasoning_effort: str | None = None
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> ModelCapabilities:
         limits = value.get("limits")
         features = value.get("features")
+        efforts = value.get("reasoning_efforts")
+        if efforts is not None and (
+            not isinstance(efforts, list)
+            or not all(isinstance(effort, str) for effort in efforts)
+        ):
+            raise ValueError("capabilities.reasoning_efforts must be an array of strings.")
+        default_effort = value.get("default_reasoning_effort")
+        if default_effort is not None and not isinstance(default_effort, str):
+            raise ValueError("capabilities.default_reasoning_effort must be a string or null.")
         return cls(
             version=_str(value.get("version")),
             limits=ModelLimits.from_dict(limits if isinstance(limits, Mapping) else {}),
             features=ModelFeatures.from_dict(features if isinstance(features, Mapping) else {}),
+            reasoning_efforts=tuple(efforts or ()),
+            default_reasoning_effort=default_effort,
             raw=dict(value),
         )
 
@@ -225,15 +245,27 @@ class ModelContextProfile:
     context_window: int
     max_output_tokens: int
     default: bool
+    qualification: str | None = None
+    pricing: ModelPricing | None = None
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> ModelContextProfile:
+        context_window = _opt_int(value.get("context_window"))
+        max_output_tokens = _opt_int(value.get("max_output_tokens"))
+        display_name = value.get("display_name")
+        if context_window is None or max_output_tokens is None:
+            raise ValueError("context profile token limits must be integers.")
+        if not isinstance(display_name, str):
+            raise ValueError("context profile display_name must be a string.")
+        pricing = value.get("pricing")
         return cls(
             id=_str(value.get("id")),
-            display_name=_str(value.get("display_name"), _str(value.get("id"))),
-            context_window=_int(value.get("context_window")),
-            max_output_tokens=_int(value.get("max_output_tokens")),
+            display_name=display_name,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
             default=_opt_bool(value.get("default")) is True,
+            qualification=_opt_str(value.get("qualification")),
+            pricing=ModelPricing.from_dict(pricing) if isinstance(pricing, Mapping) else None,
         )
 
 
@@ -252,28 +284,45 @@ class Model:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> Model:
         pricing = value.get("pricing")
-        capabilities = value.get("capabilities")
+        capabilities_value = value.get("capabilities")
+        capabilities = (
+            ModelCapabilities.from_dict(capabilities_value)
+            if isinstance(capabilities_value, Mapping)
+            else None
+        )
         profiles = value.get("context_profiles")
         efforts = value.get("reasoning_efforts")
+        if efforts is not None and (
+            not isinstance(efforts, list)
+            or not all(isinstance(effort, str) for effort in efforts)
+        ):
+            raise ValueError("reasoning_efforts must be an array of strings.")
+        default_effort = value.get("default_reasoning_effort")
+        if default_effort is not None and not isinstance(default_effort, str):
+            raise ValueError("default_reasoning_effort must be a string or null.")
+        if efforts is None and capabilities is not None:
+            resolved_efforts = capabilities.reasoning_efforts
+        else:
+            resolved_efforts = tuple(efforts or ())
+        if "default_reasoning_effort" in value:
+            resolved_default = default_effort
+        elif capabilities is not None:
+            resolved_default = capabilities.default_reasoning_effort
+        else:
+            resolved_default = None
         return cls(
             id=_str(value.get("id")),
-            object=_str(value.get("object"), "model"),
+            object=_str(value.get("object")),
             owned_by=_str(value.get("owned_by")),
-            capabilities=(
-                ModelCapabilities.from_dict(capabilities)
-                if isinstance(capabilities, Mapping)
-                else None
-            ),
+            capabilities=capabilities,
             pricing=ModelPricing.from_dict(pricing) if isinstance(pricing, Mapping) else None,
             context_profiles=tuple(
                 ModelContextProfile.from_dict(profile)
                 for profile in _list(profiles)
                 if isinstance(profile, Mapping)
             ),
-            reasoning_efforts=tuple(
-                effort for effort in _list(efforts) if isinstance(effort, str)
-            ),
-            default_reasoning_effort=_opt_str(value.get("default_reasoning_effort")),
+            reasoning_efforts=tuple(resolved_efforts),
+            default_reasoning_effort=resolved_default,
             raw=dict(value),
         )
 
@@ -298,6 +347,17 @@ class Model:
         if self.capabilities is None:
             return None
         return self.capabilities.features.streaming
+
+    @property
+    def has_reasoning_control(self) -> bool:
+        """Whether discovery advertises any reasoning mode for this model."""
+
+        return len(self.reasoning_efforts) > 0
+
+    def supports_reasoning_effort(self, effort: str) -> bool:
+        """Check an effort against this model's authoritative discovery data."""
+
+        return effort in self.reasoning_efforts
 
 
 @dataclass(frozen=True)
@@ -613,7 +673,7 @@ class MeteringPrice:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> MeteringPrice:
         return cls(
-            currency=_str(value.get("currency"), "USD"),
+            currency=_str(value.get("currency")),
             input_per_million_tokens=_str(value.get("input_per_million_tokens")),
             output_per_million_tokens=_str(value.get("output_per_million_tokens")),
             raw=dict(value),
@@ -692,5 +752,194 @@ class UsageList:
                 if isinstance(item, Mapping)
             ],
             meta=meta,
+            raw=dict(value),
+        )
+
+@dataclass(frozen=True)
+class Agent:
+    """One immutable version of a shared Agent Core configuration."""
+
+    id: str
+    slug: str
+    name: str
+    description: str
+    lifecycle: str
+    version: int
+    config: Mapping[str, Any]
+    created_by: str
+    created_at: str | None
+    updated_at: str | None
+    archived_at: str | None
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> Agent:
+        return cls(
+            id=_str(value.get("id")),
+            slug=_str(value.get("slug")),
+            name=_str(value.get("name")),
+            description=_str(value.get("description")),
+            lifecycle=_str(value.get("lifecycle")),
+            version=_int(value.get("version")),
+            config=_mapping(value.get("config")),
+            created_by=_str(value.get("createdBy")),
+            created_at=_opt_str(value.get("createdAt")),
+            updated_at=_opt_str(value.get("updatedAt")),
+            archived_at=_opt_str(value.get("archivedAt")),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
+class AgentVersion:
+    version: int
+    created_by: str
+    created_at: str | None
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> AgentVersion:
+        return cls(
+            version=_int(value.get("version")),
+            created_by=_str(value.get("createdBy")),
+            created_at=_opt_str(value.get("createdAt")),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
+class AgentLibraryEntry:
+    id: str
+    version: int
+    category: str
+    purpose: str
+    required_tools: list[str]
+    inputs: list[str]
+    outputs: list[str]
+    documentation: str
+    config: Mapping[str, Any]
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> AgentLibraryEntry:
+        return cls(
+            id=_str(value.get("id")),
+            version=_int(value.get("version")),
+            category=_str(value.get("category")),
+            purpose=_str(value.get("purpose")),
+            required_tools=[item for item in _list(value.get("requiredTools")) if isinstance(item, str)],
+            inputs=[item for item in _list(value.get("inputs")) if isinstance(item, str)],
+            outputs=[item for item in _list(value.get("outputs")) if isinstance(item, str)],
+            documentation=_str(value.get("documentation")),
+            config=_mapping(value.get("config")),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
+class AgentExecution:
+    """A durable execution snapshot and its worker-reported outcome."""
+
+    id: str
+    agent_id: str | None
+    agent_version: int | None
+    library_id: str | None
+    config: Mapping[str, Any]
+    input: str
+    status: str
+    execution_location: str
+    worker_ref: str | None
+    model_provider: str | None
+    model_id: str | None
+    output: str
+    error: str | None
+    events: list[Any]
+    artifacts: list[Any]
+    usage: Mapping[str, Any]
+    cost_usd: float | None
+    requested_by: str
+    mission_id: str | None
+    monitor_id: str | None
+    cancel_requested_at: str | None
+    created_at: str | None
+    updated_at: str | None
+    started_at: str | None
+    completed_at: str | None
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> AgentExecution:
+        cost = value.get("costUsd")
+        return cls(
+            id=_str(value.get("id")),
+            agent_id=_opt_str(value.get("agentId")),
+            agent_version=_opt_int(value.get("agentVersion")),
+            library_id=_opt_str(value.get("libraryId")),
+            config=_mapping(value.get("config")),
+            input=_str(value.get("input")),
+            status=_str(value.get("status")),
+            execution_location=_str(value.get("executionLocation")),
+            worker_ref=_opt_str(value.get("workerRef")),
+            model_provider=_opt_str(value.get("modelProvider")),
+            model_id=_opt_str(value.get("modelId")),
+            output=_str(value.get("output")),
+            error=_opt_str(value.get("error")),
+            events=_list(value.get("events")),
+            artifacts=_list(value.get("artifacts")),
+            usage=_mapping(value.get("usage")),
+            cost_usd=float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+            requested_by=_str(value.get("requestedBy")),
+            mission_id=_opt_str(value.get("missionId")),
+            monitor_id=_opt_str(value.get("monitorId")),
+            cancel_requested_at=_opt_str(value.get("cancelRequestedAt")),
+            created_at=_opt_str(value.get("createdAt")),
+            updated_at=_opt_str(value.get("updatedAt")),
+            started_at=_opt_str(value.get("startedAt")),
+            completed_at=_opt_str(value.get("completedAt")),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
+class AgentList:
+    agents: list[Agent]
+    executions: list[AgentExecution]
+    library: list[AgentLibraryEntry]
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> AgentList:
+        return cls(
+            agents=[Agent.from_dict(item) for item in _list(value.get("agents")) if isinstance(item, Mapping)],
+            executions=[
+                AgentExecution.from_dict(item)
+                for item in _list(value.get("executions"))
+                if isinstance(item, Mapping)
+            ],
+            library=[
+                AgentLibraryEntry.from_dict(item)
+                for item in _list(value.get("library"))
+                if isinstance(item, Mapping)
+            ],
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
+class AgentDetail:
+    agent: Agent
+    versions: list[AgentVersion]
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> AgentDetail:
+        agent = value.get("agent")
+        return cls(
+            agent=Agent.from_dict(agent if isinstance(agent, Mapping) else {}),
+            versions=[
+                AgentVersion.from_dict(item)
+                for item in _list(value.get("versions"))
+                if isinstance(item, Mapping)
+            ],
             raw=dict(value),
         )

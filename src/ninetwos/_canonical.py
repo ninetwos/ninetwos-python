@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ._errors import RequestValidationError
+from ._validation import is_valid_model_id, is_valid_reasoning_effort
 
 MAX_MESSAGES = 100
 MAX_CONTENT_LENGTH = 32_768
@@ -149,8 +150,10 @@ def canonicalize_chat_request(
     for validation and idempotency, matching the gateway.
     """
 
-    if not isinstance(model, str) or not model:
-        raise RequestValidationError("model must be a non-empty string.", code="invalid_model")
+    if not is_valid_model_id(model):
+        raise RequestValidationError(
+            "model must be a registered model identifier.", code="invalid_model"
+        )
 
     if context_profile is not None and (
         not isinstance(context_profile, str)
@@ -219,9 +222,10 @@ def canonicalize_chat_request(
     if stop is not None:
         payload["stop"] = _normalize_stop(stop)
     if reasoning_effort is not None:
-        if reasoning_effort not in ("low", "medium", "high", "xhigh"):
+        if not is_valid_reasoning_effort(reasoning_effort):
             raise RequestValidationError(
-                "reasoning_effort must be one of: low, medium, high, xhigh.",
+                'reasoning_effort must be a valid model-defined reasoning '
+                'identifier; "default" is a UI-only selection.',
                 code="invalid_reasoning_effort",
             )
         payload["reasoning_effort"] = reasoning_effort

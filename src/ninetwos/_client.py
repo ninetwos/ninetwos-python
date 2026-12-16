@@ -11,6 +11,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Literal, overload
+from urllib.parse import quote
 
 import httpx
 
@@ -20,7 +21,7 @@ else:  # pragma: no cover - exercised on Python 3.10
     from typing_extensions import Self
 
 from ._canonical import canonicalize_chat_request
-from ._errors import NotFoundError
+from ._errors import APIResponseError, NotFoundError, RequestValidationError
 from ._retry import RetryPolicy
 from ._streaming import AsyncStream, Stream
 from ._transport import (
@@ -29,7 +30,20 @@ from ._transport import (
     SyncTransport,
     TransportConfig,
 )
-from ._types import ChatCompletion, Model, ModelList, ReasoningEffort, RequestState, ServiceStatus, UsageList
+from ._types import (
+    Agent,
+    AgentDetail,
+    AgentExecution,
+    AgentLibraryEntry,
+    AgentList,
+    ChatCompletion,
+    Model,
+    ModelList,
+    ReasoningEffort,
+    RequestState,
+    ServiceStatus,
+    UsageList,
+)
 
 
 def _resolve_api_key(api_key: str | None) -> str | None:
@@ -51,6 +65,26 @@ def _resolve_retry_policy(retry_policy: RetryPolicy | None, max_retries: int | N
     if max_retries is not None:
         return replace(retry_policy, max_retries=max_retries)
     return retry_policy
+
+
+def _scope_fields(
+    organization_id: str | None, project_id: str | None
+) -> dict[str, str]:
+    if (organization_id is None) != (project_id is None):
+        raise RequestValidationError(
+            "organization_id and project_id must be supplied together."
+        )
+    return {
+        **({"organizationId": organization_id} if organization_id else {}),
+        **({"projectId": project_id} if project_id else {}),
+    }
+
+
+def _payload_object(data: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = data.get(key)
+    if not isinstance(value, Mapping):
+        raise APIResponseError(f"Expected account response field {key!r} to be an object.", status_code=200)
+    return value
 
 
 class ModelsResource:
@@ -393,6 +427,533 @@ class AsyncStatusResource:
         return await self._transport.status(timeout=timeout)
 
 
+class AgentExecutionsResource:
+    """Durable agent execution queue and worker-reported outcomes."""
+
+    def __init__(self, transport: SyncTransport) -> None:
+        self._transport = transport
+
+    def list(
+        self,
+        agent_id: str | None = None,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> list[AgentExecution]:
+        params = _scope_fields(organization_id, project_id)
+        if agent_id:
+            params["agentId"] = agent_id
+        data = self._transport.account_request(
+            "GET", "/api/account/agents/executions", params=params, timeout=timeout
+        )
+        return [
+            AgentExecution.from_dict(item)
+            for item in data.get("executions", [])
+            if isinstance(item, Mapping)
+        ]
+
+    def retrieve(
+        self,
+        execution_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        data = self._transport.account_request(
+            "GET",
+            f"/api/account/agents/executions/{quote(execution_id, safe='')}",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+    def create(
+        self,
+        *,
+        input: str,
+        agent_id: str | None = None,
+        library_id: str | None = None,
+        execution_location: str | None = None,
+        model: Mapping[str, Any] | None = None,
+        model_id: str | None = None,
+        model_provider: str = "ninetwos",
+        context_profile: str | None = None,
+        reasoning_effort: str | None = None,
+        idempotency_key: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        if model is not None and model_id is not None:
+            raise RequestValidationError("Pass either model or model_id, not both.")
+        selected_model = dict(model) if model is not None else None
+        if model_id is not None:
+            selected_model = {
+                "provider": model_provider,
+                "modelId": model_id,
+                **({"contextProfile": context_profile} if context_profile else {}),
+                **({"reasoningEffort": reasoning_effort} if reasoning_effort else {}),
+            }
+        body: dict[str, Any] = {
+            **_scope_fields(organization_id, project_id),
+            "input": input,
+            **({"agentId": agent_id} if agent_id else {}),
+            **({"libraryId": library_id} if library_id else {}),
+            **({"executionLocation": execution_location} if execution_location else {}),
+            **({"model": selected_model} if selected_model is not None else {}),
+        }
+        data = self._transport.account_request(
+            "POST",
+            "/api/account/agents/executions",
+            body=body,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+    def cancel(
+        self,
+        execution_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        body = {**_scope_fields(organization_id, project_id), "executionId": execution_id}
+        data = self._transport.account_request(
+            "POST", "/api/account/agents/executions/cancel", body=body, timeout=timeout
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+
+class AgentsResource:
+    """Shared, versioned Agent Core configurations and executions.
+
+    Authenticate with an ``ntwd_`` CLI/device token. The token is sent only to
+    the configured API origin through the same transport as inference calls.
+    """
+
+    def __init__(self, transport: SyncTransport) -> None:
+        self._transport = transport
+        self.executions = AgentExecutionsResource(transport)
+
+    def list(
+        self,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentList:
+        data = self._transport.account_request(
+            "GET",
+            "/api/account/agents",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentList.from_dict(data)
+
+    def retrieve(
+        self,
+        agent_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentDetail:
+        data = self._transport.account_request(
+            "GET",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentDetail.from_dict(data)
+
+    def create(
+        self,
+        config: Mapping[str, Any],
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {**_scope_fields(organization_id, project_id), "config": dict(config)}
+        data = self._transport.account_request(
+            "POST", "/api/account/agents", body=body, timeout=timeout
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    def update(
+        self,
+        agent_id: str,
+        *,
+        expected_version: int,
+        config: Mapping[str, Any],
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "action": "update",
+            "expectedVersion": expected_version,
+            "config": dict(config),
+        }
+        data = self._transport.account_request(
+            "POST",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            body=body,
+            timeout=timeout,
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    def set_lifecycle(
+        self,
+        agent_id: str,
+        lifecycle: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "action": "lifecycle",
+            "lifecycle": lifecycle,
+        }
+        data = self._transport.account_request(
+            "POST",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            body=body,
+            timeout=timeout,
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    def instantiate(
+        self,
+        library_id: str,
+        *,
+        slug: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "libraryId": library_id,
+            **({"slug": slug} if slug else {}),
+        }
+        data = self._transport.account_request(
+            "POST", "/api/account/agents/library", body=body, timeout=timeout
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    def library(
+        self,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> list[AgentLibraryEntry]:
+        return self.list(
+            organization_id=organization_id, project_id=project_id, timeout=timeout
+        ).library
+
+    def execute(
+        self,
+        *,
+        input: str,
+        agent_id: str | None = None,
+        library_id: str | None = None,
+        model: Mapping[str, Any] | None = None,
+        model_id: str | None = None,
+        model_provider: str = "ninetwos",
+        context_profile: str | None = None,
+        reasoning_effort: str | None = None,
+        idempotency_key: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        return self.executions.create(
+            input=input,
+            agent_id=agent_id,
+            library_id=library_id,
+            model=model,
+            model_id=model_id,
+            model_provider=model_provider,
+            context_profile=context_profile,
+            reasoning_effort=reasoning_effort,
+            idempotency_key=idempotency_key,
+            organization_id=organization_id,
+            project_id=project_id,
+            timeout=timeout,
+        )
+
+
+class AsyncAgentExecutionsResource:
+    """Async durable agent execution queue and outcomes."""
+
+    def __init__(self, transport: AsyncTransport) -> None:
+        self._transport = transport
+
+    async def list(
+        self,
+        agent_id: str | None = None,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> list[AgentExecution]:
+        params = _scope_fields(organization_id, project_id)
+        if agent_id:
+            params["agentId"] = agent_id
+        data = await self._transport.account_request(
+            "GET", "/api/account/agents/executions", params=params, timeout=timeout
+        )
+        return [
+            AgentExecution.from_dict(item)
+            for item in data.get("executions", [])
+            if isinstance(item, Mapping)
+        ]
+
+    async def retrieve(
+        self,
+        execution_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        data = await self._transport.account_request(
+            "GET",
+            f"/api/account/agents/executions/{quote(execution_id, safe='')}",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+    async def create(
+        self,
+        *,
+        input: str,
+        agent_id: str | None = None,
+        library_id: str | None = None,
+        execution_location: str | None = None,
+        model: Mapping[str, Any] | None = None,
+        model_id: str | None = None,
+        model_provider: str = "ninetwos",
+        context_profile: str | None = None,
+        reasoning_effort: str | None = None,
+        idempotency_key: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        if model is not None and model_id is not None:
+            raise RequestValidationError("Pass either model or model_id, not both.")
+        selected_model = dict(model) if model is not None else None
+        if model_id is not None:
+            selected_model = {
+                "provider": model_provider,
+                "modelId": model_id,
+                **({"contextProfile": context_profile} if context_profile else {}),
+                **({"reasoningEffort": reasoning_effort} if reasoning_effort else {}),
+            }
+        body: dict[str, Any] = {
+            **_scope_fields(organization_id, project_id),
+            "input": input,
+            **({"agentId": agent_id} if agent_id else {}),
+            **({"libraryId": library_id} if library_id else {}),
+            **({"executionLocation": execution_location} if execution_location else {}),
+            **({"model": selected_model} if selected_model is not None else {}),
+        }
+        data = await self._transport.account_request(
+            "POST",
+            "/api/account/agents/executions",
+            body=body,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+    async def cancel(
+        self,
+        execution_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        body = {**_scope_fields(organization_id, project_id), "executionId": execution_id}
+        data = await self._transport.account_request(
+            "POST", "/api/account/agents/executions/cancel", body=body, timeout=timeout
+        )
+        return AgentExecution.from_dict(_payload_object(data, "execution"))
+
+
+class AsyncAgentsResource:
+    """Async shared Agent Core configurations and executions."""
+
+    def __init__(self, transport: AsyncTransport) -> None:
+        self._transport = transport
+        self.executions = AsyncAgentExecutionsResource(transport)
+
+    async def list(
+        self,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentList:
+        data = await self._transport.account_request(
+            "GET",
+            "/api/account/agents",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentList.from_dict(data)
+
+    async def retrieve(
+        self,
+        agent_id: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentDetail:
+        data = await self._transport.account_request(
+            "GET",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            params=_scope_fields(organization_id, project_id),
+            timeout=timeout,
+        )
+        return AgentDetail.from_dict(data)
+
+    async def create(
+        self,
+        config: Mapping[str, Any],
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {**_scope_fields(organization_id, project_id), "config": dict(config)}
+        data = await self._transport.account_request(
+            "POST", "/api/account/agents", body=body, timeout=timeout
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    async def update(
+        self,
+        agent_id: str,
+        *,
+        expected_version: int,
+        config: Mapping[str, Any],
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "action": "update",
+            "expectedVersion": expected_version,
+            "config": dict(config),
+        }
+        data = await self._transport.account_request(
+            "POST",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            body=body,
+            timeout=timeout,
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    async def set_lifecycle(
+        self,
+        agent_id: str,
+        lifecycle: str,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "action": "lifecycle",
+            "lifecycle": lifecycle,
+        }
+        data = await self._transport.account_request(
+            "POST",
+            f"/api/account/agents/{quote(agent_id, safe='')}",
+            body=body,
+            timeout=timeout,
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    async def instantiate(
+        self,
+        library_id: str,
+        *,
+        slug: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Agent:
+        body = {
+            **_scope_fields(organization_id, project_id),
+            "libraryId": library_id,
+            **({"slug": slug} if slug else {}),
+        }
+        data = await self._transport.account_request(
+            "POST", "/api/account/agents/library", body=body, timeout=timeout
+        )
+        return Agent.from_dict(_payload_object(data, "agent"))
+
+    async def library(
+        self,
+        *,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> list[AgentLibraryEntry]:
+        result = await self.list(
+            organization_id=organization_id, project_id=project_id, timeout=timeout
+        )
+        return result.library
+
+    async def execute(
+        self,
+        *,
+        input: str,
+        agent_id: str | None = None,
+        library_id: str | None = None,
+        model: Mapping[str, Any] | None = None,
+        model_id: str | None = None,
+        model_provider: str = "ninetwos",
+        context_profile: str | None = None,
+        reasoning_effort: str | None = None,
+        idempotency_key: str | None = None,
+        organization_id: str | None = None,
+        project_id: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> AgentExecution:
+        return await self.executions.create(
+            input=input,
+            agent_id=agent_id,
+            library_id=library_id,
+            model=model,
+            model_id=model_id,
+            model_provider=model_provider,
+            context_profile=context_profile,
+            reasoning_effort=reasoning_effort,
+            idempotency_key=idempotency_key,
+            organization_id=organization_id,
+            project_id=project_id,
+            timeout=timeout,
+        )
+
+
 class Ninetwos:
     """Synchronous NineTwo's client.
 
@@ -429,6 +990,7 @@ class Ninetwos:
         )
         self._transport = SyncTransport(config, http_client=http_client)
         self.models = ModelsResource(self._transport)
+        self.agents = AgentsResource(self._transport)
         self.chat = ChatResource(self._transport)
         self.requests = RequestsResource(self._transport)
         self.usage = UsageResource(self._transport)
@@ -475,6 +1037,7 @@ class AsyncNinetwos:
         )
         self._transport = AsyncTransport(config, http_client=http_client)
         self.models = AsyncModelsResource(self._transport)
+        self.agents = AsyncAgentsResource(self._transport)
         self.chat = AsyncChatResource(self._transport)
         self.requests = AsyncRequestsResource(self._transport)
         self.usage = AsyncUsageResource(self._transport)
