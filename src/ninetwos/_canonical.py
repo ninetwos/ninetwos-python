@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ._errors import RequestValidationError
+from ._validation import is_valid_model_id, is_valid_reasoning_effort
 
 MAX_MESSAGES = 100
 MAX_CONTENT_LENGTH = 32_768
@@ -79,7 +80,90 @@ def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
     return value
 
 
-def _normalize_messages(messages: Any) -> list[dict[str, str]]:
+def _normalize_content(content: Any, index: int) -> Any:
+    if isinstance(content, str):
+        if len(content) > MAX_CONTENT_LENGTH:
+            raise RequestValidationError(
+                f"messages[{index}].content must be at most {MAX_CONTENT_LENGTH} characters.",
+                code="invalid_message_content",
+            )
+        return content
+    if content is None:
+        return None
+    if isinstance(content, (bytes, str)) or not isinstance(content, Sequence):
+        raise RequestValidationError(
+            f"messages[{index}].content must be a string, content parts, or null.",
+            code="invalid_message_content",
+        )
+    text_length = 0
+    for part in content:
+        if not isinstance(part, Mapping):
+            raise RequestValidationError(
+                f"messages[{index}] has an invalid content part.",
+                code="invalid_message_content",
+            )
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            text_length += len(part["text"])
+        elif part.get("type") == "image_url":
+            image = part.get("image_url")
+            if not isinstance(image, Mapping) or not isinstance(image.get("url"), str):
+                raise RequestValidationError(
+                    f"messages[{index}] has invalid image content.",
+                    code="invalid_message_content",
+                )
+            if len(image["url"]) > MAX_CONTENT_LENGTH:
+                raise RequestValidationError(
+                    f"messages[{index}] has invalid image content.",
+                    code="invalid_message_content",
+                )
+        else:
+            raise RequestValidationError(
+                f"messages[{index}] has an unsupported content part.",
+                code="invalid_message_content",
+            )
+    if text_length > MAX_CONTENT_LENGTH:
+        raise RequestValidationError(
+            f"messages[{index}].content must be at most {MAX_CONTENT_LENGTH} characters.",
+            code="invalid_message_content",
+        )
+    return list(content)
+
+
+def _normalize_tool_calls(value: Any, index: int) -> list[dict[str, Any]]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) > 64:
+        raise RequestValidationError(
+            f"messages[{index}].tool_calls must be a bounded array.",
+            code="invalid_tool_calls",
+        )
+    normalized: list[dict[str, Any]] = []
+    for tool_index, call in enumerate(value):
+        if not isinstance(call, Mapping):
+            raise RequestValidationError(
+                f"messages[{index}] tool call {tool_index} is invalid.",
+                code="invalid_tool_calls",
+            )
+        fn = call.get("function")
+        if (
+            not isinstance(call.get("id"), str)
+            or call.get("type") != "function"
+            or not isinstance(fn, Mapping)
+            or not isinstance(fn.get("name"), str)
+            or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,63}", fn["name"])
+            or not isinstance(fn.get("arguments"), str)
+        ):
+            raise RequestValidationError(
+                f"messages[{index}] tool call {tool_index} is invalid.",
+                code="invalid_tool_calls",
+            )
+        normalized.append({
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": fn["name"], "arguments": fn["arguments"]},
+        })
+    return normalized
+
+
+def _normalize_messages(messages: Any) -> list[dict[str, Any]]:
     if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence):
         raise RequestValidationError(
             "messages must be a sequence of message objects.", code="invalid_messages"
@@ -89,29 +173,107 @@ def _normalize_messages(messages: Any) -> list[dict[str, str]]:
             f"messages must contain between 1 and {MAX_MESSAGES} entries.",
             code="invalid_messages",
         )
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     for index, item in enumerate(messages):
         if not isinstance(item, Mapping):
             raise RequestValidationError(
                 f"messages[{index}] must be an object.", code="invalid_messages"
             )
-        message = item
-        role = message.get("role")
-        content = message.get("content")
-        if role not in ("system", "user", "assistant"):
+        role = item.get("role")
+        if role not in ("system", "user", "assistant", "tool"):
             raise RequestValidationError(
-                f"messages[{index}].role must be one of: system, user, assistant.",
+                f"messages[{index}].role must be one of: system, user, assistant, tool.",
                 code="invalid_message_role",
             )
-        if not isinstance(content, str) or len(content) > MAX_CONTENT_LENGTH:
+        result: dict[str, Any] = {
+            "role": role,
+            "content": _normalize_content(item.get("content"), index),
+        }
+        if "tool_calls" in item:
+            result["tool_calls"] = _normalize_tool_calls(item.get("tool_calls"), index)
+        if "tool_call_id" in item:
+            tool_call_id = item.get("tool_call_id")
+            if not isinstance(tool_call_id, str) or not tool_call_id:
+                raise RequestValidationError(
+                    f"messages[{index}].tool_call_id is invalid.",
+                    code="invalid_tool_calls",
+                )
+            result["tool_call_id"] = tool_call_id
+        if role == "tool" and "tool_call_id" not in result:
             raise RequestValidationError(
-                f"messages[{index}].content must be a string of at most {MAX_CONTENT_LENGTH} characters.",
-                code="invalid_message_content",
+                f"messages[{index}] tool messages require tool_call_id.",
+                code="invalid_tool_calls",
             )
-        # Unknown message fields are ignored by the gateway's validated
-        # canonical form, so they are not sent or hashed.
-        normalized.append({"role": role, "content": content})
+        if "name" in item:
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                raise RequestValidationError(
+                    f"messages[{index}].name is invalid.", code="invalid_messages"
+                )
+            result["name"] = name
+        normalized.append(result)
     return normalized
+
+
+def _normalize_tools(value: Any) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) > 64:
+        raise RequestValidationError(
+            "tools must be a bounded array of function tools.", code="invalid_tools"
+        )
+    tools: list[dict[str, Any]] = []
+    for index, tool in enumerate(value):
+        if not isinstance(tool, Mapping):
+            raise RequestValidationError(f"Tool {index} is invalid.", code="invalid_tools")
+        fn = tool.get("function")
+        if (
+            tool.get("type") != "function"
+            or not isinstance(fn, Mapping)
+            or not isinstance(fn.get("name"), str)
+            or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,63}", fn["name"])
+            or (
+                "parameters" in fn
+                and not isinstance(fn.get("parameters"), Mapping)
+            )
+        ):
+            raise RequestValidationError(f"Tool {index} is invalid.", code="invalid_tools")
+        normalized: dict[str, Any] = {"type": "function", "function": {"name": fn["name"]}}
+        if isinstance(fn.get("description"), str):
+            normalized["function"]["description"] = fn["description"]
+        if "parameters" in fn:
+            normalized["function"]["parameters"] = dict(fn["parameters"])
+        if isinstance(fn.get("strict"), bool):
+            normalized["function"]["strict"] = fn["strict"]
+        tools.append(normalized)
+    return tools
+
+
+def _normalize_tool_choice(value: Any) -> Any:
+    if value is None:
+        return None
+    if value in ("none", "auto", "required"):
+        return value
+    if not isinstance(value, Mapping):
+        raise RequestValidationError("tool_choice is invalid.", code="invalid_tool_choice")
+    fn = value.get("function")
+    if value.get("type") != "function" or not isinstance(fn, Mapping) or not isinstance(fn.get("name"), str):
+        raise RequestValidationError("tool_choice is invalid.", code="invalid_tool_choice")
+    return {"type": "function", "function": {"name": fn["name"]}}
+
+
+def _normalize_response_format(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise RequestValidationError(
+            "response_format must be an object.", code="invalid_response_format"
+        )
+    if value.get("type") in ("text", "json_object"):
+        return {"type": value["type"]}
+    if value.get("type") == "json_schema" and isinstance(value.get("json_schema"), Mapping):
+        return {"type": "json_schema", "json_schema": dict(value["json_schema"])}
+    raise RequestValidationError("response_format is invalid.", code="invalid_response_format")
 
 
 def _normalize_stop(stop: Any) -> list[str]:
@@ -136,6 +298,11 @@ def canonicalize_chat_request(
     top_p: Any = None,
     stop: Any = None,
     reasoning_effort: Any = None,
+    context_profile: Any = None,
+    tools: Any = None,
+    tool_choice: Any = None,
+    parallel_tool_calls: Any = None,
+    response_format: Any = None,
     stream: Any = False,
     stream_options: Any = None,
     extra_body: Any = None,
@@ -148,8 +315,19 @@ def canonicalize_chat_request(
     for validation and idempotency, matching the gateway.
     """
 
-    if not isinstance(model, str) or not model:
-        raise RequestValidationError("model must be a non-empty string.", code="invalid_model")
+    if not is_valid_model_id(model):
+        raise RequestValidationError(
+            "model must be a registered model identifier.", code="invalid_model"
+        )
+
+    if context_profile is not None and (
+        not isinstance(context_profile, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,49}", context_profile)
+    ):
+        raise RequestValidationError(
+            "context_profile must be a valid profile identifier.",
+            code="invalid_context_profile",
+        )
 
     if max_completion_tokens is not None:
         resolved_max_tokens = max_completion_tokens
@@ -183,6 +361,25 @@ def canonicalize_chat_request(
         "stream": stream,
     }
 
+    if context_profile is not None:
+        payload["context_profile"] = context_profile
+
+    normalized_tools = _normalize_tools(tools)
+    if normalized_tools is not None:
+        payload["tools"] = normalized_tools
+    normalized_tool_choice = _normalize_tool_choice(tool_choice)
+    if normalized_tool_choice is not None:
+        payload["tool_choice"] = normalized_tool_choice
+    if parallel_tool_calls is not None:
+        if not isinstance(parallel_tool_calls, bool):
+            raise RequestValidationError(
+                "parallel_tool_calls must be a boolean.", code="invalid_tool_choice"
+            )
+        payload["parallel_tool_calls"] = parallel_tool_calls
+    normalized_response_format = _normalize_response_format(response_format)
+    if normalized_response_format is not None:
+        payload["response_format"] = normalized_response_format
+
     if temperature is not None:
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
             raise RequestValidationError(
@@ -206,9 +403,10 @@ def canonicalize_chat_request(
     if stop is not None:
         payload["stop"] = _normalize_stop(stop)
     if reasoning_effort is not None:
-        if reasoning_effort not in ("low", "xhigh"):
+        if not is_valid_reasoning_effort(reasoning_effort):
             raise RequestValidationError(
-                "reasoning_effort must be 'low' or 'xhigh'.",
+                'reasoning_effort must be a valid model-defined reasoning '
+                'identifier; "default" is a UI-only selection.',
                 code="invalid_reasoning_effort",
             )
         payload["reasoning_effort"] = reasoning_effort

@@ -66,7 +66,11 @@ def test_stream_flag_is_part_of_identity():
         {"top_p": -0.1},
         {"stop": "not-a-list"},
         {"stop": ["a", "b", "c", "d", "e"]},
-        {"reasoning_effort": "medium"},
+        {"reasoning_effort": ""},
+        {"reasoning_effort": "default"},
+        {"reasoning_effort": "Invalid Effort"},
+        {"reasoning_effort": "1future"},
+        {"reasoning_effort": "a" * 65},
         {"stream_options": {"include_usage": "yes"}},
     ],
 )
@@ -141,3 +145,88 @@ def test_non_object_extra_body_is_invalid_request():
     with pytest.raises(RequestValidationError) as caught:
         make(extra_body=["not", "an", "object"])
     assert caught.value.code == "invalid_request"
+
+
+def test_context_profile_and_medium_reasoning_are_canonical():
+    request = make(context_profile="extended", reasoning_effort="medium")
+    assert request.payload["context_profile"] == "extended"
+    assert request.payload["reasoning_effort"] == "medium"
+    assert b'"context_profile":"extended"' in request.body
+    assert b'"reasoning_effort":"medium"' in request.body
+
+
+@pytest.mark.parametrize("profile", ["", "Invalid Profile", "a" * 51, "/etc/passwd"])
+def test_invalid_context_profile_is_rejected(profile):
+    with pytest.raises(RequestValidationError) as caught:
+        make(context_profile=profile)
+    assert caught.value.code == "invalid_context_profile"
+
+
+@pytest.mark.parametrize(
+    "effort",
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max", "future_mode"],
+)
+def test_model_defined_reasoning_identifiers_pass_unchanged(effort):
+    request = make(model="zuv-100", reasoning_effort=effort)
+    assert request.payload["model"] == "zuv-100"
+    assert request.payload["reasoning_effort"] == effort
+
+
+def test_omitted_reasoning_stays_omitted():
+    request = make(model="future-model")
+    assert "reasoning_effort" not in request.payload
+
+
+def test_default_reasoning_literal_is_ui_only_and_rejected_on_wire():
+    with pytest.raises(RequestValidationError) as caught:
+        make(reasoning_effort="default")
+    assert caught.value.code == "invalid_reasoning_effort"
+
+
+@pytest.mark.parametrize("model", ["", "Invalid Model", "-future", "a" * 101])
+def test_invalid_model_identifiers_are_rejected(model):
+    with pytest.raises(RequestValidationError) as caught:
+        make(model=model)
+    assert caught.value.code == "invalid_model"
+
+
+def test_canonical_tool_contract_and_response_format():
+    from ninetwos._canonical import canonicalize_chat_request
+
+    request = canonicalize_chat_request(
+        model="test-model",
+        messages=[
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city":"Paris"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ],
+        max_completion_tokens=512,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        tool_choice={"type": "function", "function": {"name": "weather"}},
+        parallel_tool_calls=False,
+        response_format={"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}},
+    )
+    assert request.payload["tools"][0]["function"]["parameters"]["properties"]["city"]["type"] == "string"
+    assert request.payload["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"city":"Paris"}'
+    assert request.payload["messages"][2]["tool_call_id"] == "call_1"
+    assert request.payload["response_format"]["type"] == "json_schema"
+    assert request.payload["parallel_tool_calls"] is False

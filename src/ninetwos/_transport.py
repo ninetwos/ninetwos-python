@@ -15,6 +15,7 @@ financially sensitive invariants:
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
@@ -54,6 +55,7 @@ from ._retry import (
 )
 from ._streaming import AsyncStream, Stream
 from ._types import ChatCompletion, ModelList, RequestState, ResponseMeta, ServiceStatus, UsageList
+from ._validation import is_valid_model_id
 from ._version import __version__
 
 DEFAULT_BASE_URL = "https://api.ninetwos.com"
@@ -69,6 +71,65 @@ def resolve_timeout(value: float | httpx.Timeout | None) -> httpx.Timeout:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return httpx.Timeout(float(value))
     raise RequestValidationError("timeout must be a positive number, httpx.Timeout, or None.")
+
+
+def _model_list_from_response(data: Mapping[str, Any], meta: ResponseMeta) -> ModelList:
+    """Validate discovery before exposing it.
+
+    A successful HTTP response with an unexpected shape is an explicit
+    ``UnexpectedResponseError``; the SDK never turns it into an empty list,
+    a bootstrap model, or fabricated capability metadata.
+    """
+
+    def malformed(message: str) -> UnexpectedResponseError:
+        return UnexpectedResponseError(
+            f"Malformed model discovery response: {message}",
+            status_code=200,
+            request_id=meta.request_id,
+            body=dict(data),
+        )
+
+    if data.get("object") != "list" or not isinstance(data.get("data"), list):
+        raise malformed('expected object="list" and a data array.')
+    for entry in data["data"]:
+        if not isinstance(entry, Mapping):
+            raise malformed("each model must be an object.")
+        if not is_valid_model_id(entry.get("id")):
+            raise malformed("model.id must be a valid registered model identifier.")
+        if entry.get("object") != "model":
+            raise malformed('model.object must be "model".')
+        if not isinstance(entry.get("owned_by"), str):
+            raise malformed("model.owned_by must be a string.")
+        capabilities = entry.get("capabilities")
+        if not isinstance(capabilities, Mapping):
+            raise malformed("model.capabilities must be an object.")
+        if capabilities.get("version") != "1":
+            raise malformed('capabilities.version must be "1".')
+        if not isinstance(capabilities.get("limits"), Mapping):
+            raise malformed("capabilities.limits must be an object.")
+        if not isinstance(capabilities.get("features"), Mapping):
+            raise malformed("capabilities.features must be an object.")
+        for owner, field in (
+            (entry, "reasoning_efforts"),
+            (capabilities, "reasoning_efforts"),
+        ):
+            efforts = owner.get(field)
+            if efforts is not None and (
+                not isinstance(efforts, list)
+                or not all(isinstance(effort, str) for effort in efforts)
+            ):
+                raise malformed(f"{field} must be an array of strings.")
+        for owner, field in (
+            (entry, "default_reasoning_effort"),
+            (capabilities, "default_reasoning_effort"),
+        ):
+            default_effort = owner.get(field)
+            if default_effort is not None and not isinstance(default_effort, str):
+                raise malformed(f"{field} must be a string or null.")
+    try:
+        return ModelList.from_dict(data, meta)
+    except ValueError as exc:
+        raise malformed(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -409,7 +470,47 @@ class SyncTransport(_BaseTransport):
 
     def models(self, *, timeout: float | httpx.Timeout | None = None) -> ModelList:
         data, meta = self._get_json("/v1/models", timeout=timeout)
-        return ModelList.from_dict(data, meta)
+        return _model_list_from_response(data, meta)
+
+    def account_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Mapping[str, Any]:
+        """Send an authenticated account/control-plane request.
+
+        Agent and workspace records are account-scoped rather than inference
+        operations. They still use the same origin allowlist, credential and
+        error mapping, but do not create a financial/idempotency operation.
+        """
+        content = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+        request = self._build_request(
+            method, path, content=content, params=params, timeout=timeout
+        )
+        if idempotency_key is not None:
+            request.headers["Idempotency-Key"] = validate_idempotency_key(idempotency_key)
+        try:
+            response = self._client.send(request)
+        except Exception as exc:
+            raise self._transport_error(exc, operation=None, method=method, stream=False) from exc
+        request_id = self._response_request_id(response)
+        payload = self._decode_error_body(response)
+        if 200 <= response.status_code < 300:
+            if not isinstance(payload, Mapping):
+                raise APIResponseError(
+                    "Expected a JSON object response.",
+                    status_code=response.status_code,
+                    request_id=request_id,
+                )
+            return payload
+        raise self._error_from_response(
+            response, operation=None, request_id=request_id, stream=False
+        )
 
     def status(self, *, timeout: float | httpx.Timeout | None = None) -> ServiceStatus:
         data, meta = self._get_json("/api/v1/status", timeout=timeout)
@@ -966,7 +1067,42 @@ class AsyncTransport(_BaseTransport):
 
     async def models(self, *, timeout: float | httpx.Timeout | None = None) -> ModelList:
         data, meta = await self._get_json("/v1/models", timeout=timeout)
-        return ModelList.from_dict(data, meta)
+        return _model_list_from_response(data, meta)
+
+    async def account_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Mapping[str, Any]:
+        """Async counterpart to :meth:`SyncTransport.account_request`."""
+        content = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+        request = self._build_request(
+            method, path, content=content, params=params, timeout=timeout
+        )
+        if idempotency_key is not None:
+            request.headers["Idempotency-Key"] = validate_idempotency_key(idempotency_key)
+        try:
+            response = await self._client.send(request)
+        except Exception as exc:
+            raise self._transport_error(exc, operation=None, method=method, stream=False) from exc
+        request_id = self._response_request_id(response)
+        payload = self._decode_error_body(response)
+        if 200 <= response.status_code < 300:
+            if not isinstance(payload, Mapping):
+                raise APIResponseError(
+                    "Expected a JSON object response.",
+                    status_code=response.status_code,
+                    request_id=request_id,
+                )
+            return payload
+        raise self._error_from_response(
+            response, operation=None, request_id=request_id, stream=False
+        )
 
     async def status(self, *, timeout: float | httpx.Timeout | None = None) -> ServiceStatus:
         data, meta = await self._get_json("/api/v1/status", timeout=timeout)

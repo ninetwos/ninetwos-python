@@ -121,9 +121,29 @@ class MockServer:
                     "owned_by": "NineTwo's",
                     "pricing": {
                         "currency": "USD",
-                        "input_per_million_tokens": "$1.25",
-                        "output_per_million_tokens": "$2.85",
+                        "input_per_million_tokens": "1.25",
+                        "output_per_million_tokens": "2.85",
                     },
+                    "context_profiles": [
+                        {
+                            "id": "standard",
+                            "display_name": "Standard (256K)",
+                            "context_window": 262144,
+                            "max_output_tokens": 16384,
+                            "default": True,
+                            "qualification": "qualified",
+                        },
+                        {
+                            "id": "extended",
+                            "display_name": "Extended (1M)",
+                            "context_window": 1048576,
+                            "max_output_tokens": 16384,
+                            "default": False,
+                            "qualification": "qualified",
+                        },
+                    ],
+                    "reasoning_efforts": ["low", "medium", "high"],
+                    "default_reasoning_effort": "medium",
                     "capabilities": {
                         "version": "1",
                         "limits": {
@@ -166,14 +186,14 @@ class MockServer:
                 {
                     "id": "meter-1",
                     "execution_id": "exec-1",
-                    "model": {"id": "zuv-0.5", "name": "Zuv 0.5"},
+                    "model": {"id": "zuv-0.5", "name": "zuv-0.5"},
                     "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
                     "finish_reason": "stop",
                     "outcome": "completed",
                     "price": {
                         "currency": "USD",
-                        "input_per_million_tokens": "$1.25",
-                        "output_per_million_tokens": "$2.85",
+                        "input_per_million_tokens": "1.25",
+                        "output_per_million_tokens": "2.85",
                     },
                     "evidence": {
                         "digest": "abc123",
@@ -440,7 +460,7 @@ class MockServer:
             "id": record.request_id,
             "object": "chat.completion",
             "created": record.created,
-            "model": request_json.get("model", "zuv-0.5"),
+            "model": request_json.get("model", ""),
             "choices": [
                 {
                     "index": 0,
@@ -479,7 +499,7 @@ class MockServer:
                 "id": record.request_id,
                 "object": "chat.completion.chunk",
                 "created": record.created,
-                "model": request_json.get("model", "zuv-0.5"),
+                "model": request_json.get("model", ""),
                 "choices": [
                     {"index": 0, "delta": delta, "finish_reason": None}
                 ],
@@ -489,7 +509,7 @@ class MockServer:
             "id": record.request_id,
             "object": "chat.completion.chunk",
             "created": record.created,
-            "model": request_json.get("model", "zuv-0.5"),
+            "model": request_json.get("model", ""),
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         }
         events.append(f"data: {json.dumps(final_chunk)}\n\n".encode())
