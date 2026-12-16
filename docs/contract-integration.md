@@ -9,6 +9,8 @@ as a versioned artifact in the
 | Area | SDK behavior |
 | --- | --- |
 | Models | Dynamic `capabilities` on `GET /v1/models`, including context and output limits. |
+| Context | `context_profile` selects a context budget of the same model identity. Zuv 1 exposes Standard (262,144) and Extended (1,048,576); it is not a second model. |
+| Reasoning | `reasoning_effort` accepts `low`, `medium`, `high`, and legacy `xhigh`. The literal `default` is rejected; omission uses the model's advertised default. |
 | Output tokens | `max_completion_tokens` is canonical; `max_tokens` is a nullish-fallback alias. |
 | Validation | Structural request and `stream_options` validation happens before replay or HTTP. |
 | Idempotency | Strict 1–200 character keys; one key and one canonical payload per logical operation. |

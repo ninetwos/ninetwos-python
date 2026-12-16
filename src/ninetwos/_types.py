@@ -19,7 +19,7 @@ else:  # pragma: no cover - exercised on Python 3.10
     from typing_extensions import NotRequired, Required
 
 Role = Literal["system", "user", "assistant"]
-ReasoningEffort = Literal["low", "xhigh"]
+ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 RequestStatus = Literal[
     "queued",
     "processing",
@@ -59,6 +59,7 @@ class ChatCompletionRequest(TypedDict, total=False):
     top_p: NotRequired[float]
     stop: NotRequired[Sequence[str]]
     reasoning_effort: NotRequired[ReasoningEffort]
+    context_profile: NotRequired[str]
     stream: NotRequired[bool]
     stream_options: NotRequired[StreamOptions]
 
@@ -216,18 +217,44 @@ class ModelCapabilities:
 
 
 @dataclass(frozen=True)
+class ModelContextProfile:
+    """A selectable context budget for one canonical model identity."""
+
+    id: str
+    display_name: str
+    context_window: int
+    max_output_tokens: int
+    default: bool
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ModelContextProfile:
+        return cls(
+            id=_str(value.get("id")),
+            display_name=_str(value.get("display_name"), _str(value.get("id"))),
+            context_window=_int(value.get("context_window")),
+            max_output_tokens=_int(value.get("max_output_tokens")),
+            default=_opt_bool(value.get("default")) is True,
+        )
+
+
+@dataclass(frozen=True)
 class Model:
     id: str
     object: str
     owned_by: str
     capabilities: ModelCapabilities | None = None
     pricing: ModelPricing | None = None
+    context_profiles: tuple[ModelContextProfile, ...] = ()
+    reasoning_efforts: tuple[str, ...] = ()
+    default_reasoning_effort: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> Model:
         pricing = value.get("pricing")
         capabilities = value.get("capabilities")
+        profiles = value.get("context_profiles")
+        efforts = value.get("reasoning_efforts")
         return cls(
             id=_str(value.get("id")),
             object=_str(value.get("object"), "model"),
@@ -238,6 +265,15 @@ class Model:
                 else None
             ),
             pricing=ModelPricing.from_dict(pricing) if isinstance(pricing, Mapping) else None,
+            context_profiles=tuple(
+                ModelContextProfile.from_dict(profile)
+                for profile in _list(profiles)
+                if isinstance(profile, Mapping)
+            ),
+            reasoning_efforts=tuple(
+                effort for effort in _list(efforts) if isinstance(effort, str)
+            ),
+            default_reasoning_effort=_opt_str(value.get("default_reasoning_effort")),
             raw=dict(value),
         )
 

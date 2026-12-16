@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from conftest import make_async_client, make_sync_client
 from mock_server import MockServer
@@ -191,3 +193,28 @@ async def test_async_status_resource(server: MockServer):
         assert status.status == "ok"
     finally:
         await client.aclose()
+
+
+def test_model_context_profiles_and_default_reasoning(client):
+    model = client.models.list().data[0]
+    assert [profile.id for profile in model.context_profiles] == ["standard", "extended"]
+    assert [profile.context_window for profile in model.context_profiles] == [262144, 1048576]
+    assert model.context_profiles[0].default is True
+    assert model.reasoning_efforts == ("low", "medium", "high")
+    assert model.default_reasoning_effort == "medium"
+
+
+def test_chat_completion_sends_context_profile_and_medium_reasoning(client, server):
+    result = client.chat.completions.create(
+        model="zuv-1",
+        messages=[{"role": "user", "content": "Hi"}],
+        max_completion_tokens=16,
+        context_profile="extended",
+        reasoning_effort="medium",
+        idempotency_key="context-medium",
+    )
+    assert result.output_text == "Hello"
+    payload = json.loads(server.payloads_seen[-1])
+    assert payload["model"] == "zuv-1"
+    assert payload["context_profile"] == "extended"
+    assert payload["reasoning_effort"] == "medium"

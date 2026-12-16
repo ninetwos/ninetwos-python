@@ -124,6 +124,24 @@ class MockServer:
                         "input_per_million_tokens": "$1.25",
                         "output_per_million_tokens": "$2.85",
                     },
+                    "context_profiles": [
+                        {
+                            "id": "standard",
+                            "display_name": "Standard (256K)",
+                            "context_window": 262144,
+                            "max_output_tokens": 16384,
+                            "default": True,
+                        },
+                        {
+                            "id": "extended",
+                            "display_name": "Extended (1M)",
+                            "context_window": 1048576,
+                            "max_output_tokens": 16384,
+                            "default": False,
+                        },
+                    ],
+                    "reasoning_efforts": ["low", "medium", "high"],
+                    "default_reasoning_effort": "medium",
                     "capabilities": {
                         "version": "1",
                         "limits": {

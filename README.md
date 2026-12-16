@@ -126,8 +126,11 @@ from ninetwos import Ninetwos
 with Ninetwos() as client:
     try:
         result = client.chat.completions.create(
-            model="zuv-0.5",
+            model="zuv-1",
             messages=[{"role": "user", "content": "Process order 123"}],
+            max_completion_tokens=1024,
+            context_profile="standard",
+            reasoning_effort="medium",
             idempotency_key="order-123-attempt-1",
         )
     except Exception as error:

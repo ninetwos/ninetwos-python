@@ -66,7 +66,7 @@ def test_stream_flag_is_part_of_identity():
         {"top_p": -0.1},
         {"stop": "not-a-list"},
         {"stop": ["a", "b", "c", "d", "e"]},
-        {"reasoning_effort": "medium"},
+        {"reasoning_effort": "minimal"},
         {"stream_options": {"include_usage": "yes"}},
     ],
 )
@@ -141,3 +141,24 @@ def test_non_object_extra_body_is_invalid_request():
     with pytest.raises(RequestValidationError) as caught:
         make(extra_body=["not", "an", "object"])
     assert caught.value.code == "invalid_request"
+
+
+def test_context_profile_and_medium_reasoning_are_canonical():
+    request = make(context_profile="extended", reasoning_effort="medium")
+    assert request.payload["context_profile"] == "extended"
+    assert request.payload["reasoning_effort"] == "medium"
+    assert b'"context_profile":"extended"' in request.body
+    assert b'"reasoning_effort":"medium"' in request.body
+
+
+@pytest.mark.parametrize("profile", ["", "Invalid Profile", "a" * 51, "/etc/passwd"])
+def test_invalid_context_profile_is_rejected(profile):
+    with pytest.raises(RequestValidationError) as caught:
+        make(context_profile=profile)
+    assert caught.value.code == "invalid_context_profile"
+
+
+def test_default_reasoning_literal_is_not_a_wire_value():
+    with pytest.raises(RequestValidationError) as caught:
+        make(reasoning_effort="default")
+    assert caught.value.code == "invalid_reasoning_effort"

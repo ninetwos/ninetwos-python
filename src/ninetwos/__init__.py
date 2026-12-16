@@ -74,6 +74,7 @@ from ._types import (
     MeteringUsage,
     Model,
     ModelCapabilities,
+    ModelContextProfile,
     ModelFeatures,
     ModelLimits,
     ModelList,
@@ -132,6 +133,7 @@ __all__ = [
     # response types
     "Model",
     "ModelCapabilities",
+    "ModelContextProfile",
     "ModelFeatures",
     "ModelLimits",
     "ModelList",

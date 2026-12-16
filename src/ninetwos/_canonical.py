@@ -136,6 +136,7 @@ def canonicalize_chat_request(
     top_p: Any = None,
     stop: Any = None,
     reasoning_effort: Any = None,
+    context_profile: Any = None,
     stream: Any = False,
     stream_options: Any = None,
     extra_body: Any = None,
@@ -150,6 +151,15 @@ def canonicalize_chat_request(
 
     if not isinstance(model, str) or not model:
         raise RequestValidationError("model must be a non-empty string.", code="invalid_model")
+
+    if context_profile is not None and (
+        not isinstance(context_profile, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,49}", context_profile)
+    ):
+        raise RequestValidationError(
+            "context_profile must be a valid profile identifier.",
+            code="invalid_context_profile",
+        )
 
     if max_completion_tokens is not None:
         resolved_max_tokens = max_completion_tokens
@@ -183,6 +193,9 @@ def canonicalize_chat_request(
         "stream": stream,
     }
 
+    if context_profile is not None:
+        payload["context_profile"] = context_profile
+
     if temperature is not None:
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
             raise RequestValidationError(
@@ -206,9 +219,9 @@ def canonicalize_chat_request(
     if stop is not None:
         payload["stop"] = _normalize_stop(stop)
     if reasoning_effort is not None:
-        if reasoning_effort not in ("low", "xhigh"):
+        if reasoning_effort not in ("low", "medium", "high", "xhigh"):
             raise RequestValidationError(
-                "reasoning_effort must be 'low' or 'xhigh'.",
+                "reasoning_effort must be one of: low, medium, high, xhigh.",
                 code="invalid_reasoning_effort",
             )
         payload["reasoning_effort"] = reasoning_effort
